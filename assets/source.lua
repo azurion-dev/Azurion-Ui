@@ -6,7 +6,7 @@
 	  • Tecla de abrir/fechar = LeftAlt (configurável: ToggleKey)
 	  • Botão flutuante ao fechar no X (FloatingButton), arrastável no PC e no celular
 	  • Janela arrastável no celular (touch) + redimensionável (Resizable / SetSize)
-	  • Cursor do Roblox (DragDetector Hover/Activated) ao passar/arrastar, movimento instantâneo
+	  • Cursor-UI com os assets do Roblox (DragDetector Hover/Activated) ao passar/arrastar, movimento instantâneo
 	  • Todos os ícones agora são Lucide (mesma fonte de ícones usada pelo Rayfield)
 	  • Barra de pesquisa nas abas
 	  • Novas funções: SetName / SetCallback / SetIcon / SetVisible / Destroy nos elementos,
@@ -176,33 +176,99 @@ local function AddConnection(Signal, Function)
 end
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Cursor de arrastar: usa os cursores do próprio Roblox (DragDetector)
---   Hover  -> HoverCursor.png      Arrastando -> ActivatedCursor.png
+-- Cursor de arrastar: uma UI que segue o mouse usando os assets do Roblox
+--   DragDetector/HoverCursor.png     -> arrastável (sem arrastar)
+--   DragDetector/ActivatedCursor.png -> arrastando
+-- Se os assets não existirem nesse cliente, usa ícones Lucide como reserva.
 --------------------------------------------------------------------------------
 local HOVER_CURSOR = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png"
 local ACTIVATED_CURSOR = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png"
+local CURSOR_SIZE = 32 -- tamanho em pixels (mude com Azurion:SetCursorSize)
 
 local HasMouse = UserInputService.MouseEnabled
 local CursorRequests = {}
 local CursorActive = false
-local PreviousMouseIcon = ""
+local PreviousMouseIconEnabled = true
+local CursorRender = nil
+local UseFallbackCursor = false
+
+local CursorGui = Instance.new("ScreenGui")
+CursorGui.Name = "AzurionCursor"
+CursorGui.ResetOnSpawn = false
+CursorGui.IgnoreGuiInset = true
+CursorGui.DisplayOrder = 999999
+CursorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ProtectGui(CursorGui)
+DestroyOld("AzurionCursor", CursorGui)
+
+local CursorImage = Instance.new("ImageLabel")
+CursorImage.Name = "DragCursor"
+CursorImage.BackgroundTransparency = 1
+CursorImage.Size = UDim2.new(0, CURSOR_SIZE, 0, CURSOR_SIZE)
+CursorImage.AnchorPoint = Vector2.new(0.5, 0.5)
+CursorImage.ZIndex = 100
+CursorImage.Visible = false
+CursorImage.Active = false
+CursorImage.Parent = CursorGui
+
+function Azurion:SetCursorSize(Size)
+	CURSOR_SIZE = Size
+	CursorImage.Size = UDim2.new(0, CURSOR_SIZE, 0, CURSOR_SIZE)
+end
+
+-- Verifica se os assets do Roblox carregam; senão usa o reserva Lucide
+task.spawn(function()
+	local Test = Instance.new("ImageLabel")
+	Test.Size = UDim2.new(0, 1, 0, 1)
+	Test.BackgroundTransparency = 1
+	Test.ImageTransparency = 1
+	Test.Image = HOVER_CURSOR
+	Test.Parent = CursorGui
+	local Waited = 0
+	while not Test.IsLoaded and Waited < 2 do
+		task.wait(0.1)
+		Waited = Waited + 0.1
+	end
+	if not Test.IsLoaded then
+		UseFallbackCursor = true
+	end
+	Test:Destroy()
+end)
+
+local function SetCursorVisual(Dragging)
+	if UseFallbackCursor then
+		ApplyIcon(CursorImage, Dragging and "grab" or "hand")
+		CursorImage.ImageColor3 = Color3.fromRGB(255, 255, 255)
+	else
+		CursorImage.ImageRectOffset = ZeroVector
+		CursorImage.ImageRectSize = ZeroVector
+		CursorImage.Image = Dragging and ACTIVATED_CURSOR or HOVER_CURSOR
+		CursorImage.ImageColor3 = Color3.fromRGB(255, 255, 255)
+	end
+end
 
 local function RefreshCursor()
-	local Wanted = nil
-	if CursorRequests.Drag then
-		Wanted = ACTIVATED_CURSOR
-	elseif CursorRequests.Hover then
-		Wanted = HOVER_CURSOR
-	end
+	local Wanted = CursorRequests.Drag or CursorRequests.Hover
 	if Wanted and HasMouse and Azurion:IsRunning() then
+		SetCursorVisual(CursorRequests.Drag and true or false)
 		if not CursorActive then
 			CursorActive = true
-			PreviousMouseIcon = UserInputService.MouseIcon
+			PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
+			UserInputService.MouseIconEnabled = false
+			CursorImage.Visible = true
+			CursorRender = RunService.RenderStepped:Connect(function()
+				local Location = UserInputService:GetMouseLocation()
+				CursorImage.Position = UDim2.new(0, Location.X, 0, Location.Y)
+			end)
 		end
-		UserInputService.MouseIcon = Wanted
 	elseif CursorActive then
 		CursorActive = false
-		UserInputService.MouseIcon = PreviousMouseIcon
+		CursorImage.Visible = false
+		if CursorRender then
+			CursorRender:Disconnect()
+			CursorRender = nil
+		end
+		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
 	end
 end
 
@@ -222,6 +288,7 @@ end
 Gui.Destroying:Connect(function()
 	CursorRequests = {}
 	RefreshCursor()
+	pcall(function() CursorGui:Destroy() end)
 	for _, Connection in next, Azurion.Connections do
 		pcall(function() Connection:Disconnect() end)
 	end
