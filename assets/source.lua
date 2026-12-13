@@ -189,7 +189,6 @@ local HasMouse = UserInputService.MouseEnabled
 local CursorRequests = {}
 local CursorActive = false
 local PreviousMouseIconEnabled = true
-local CursorRender = nil
 local UseFallbackCursor = false
 
 local CursorGui = Instance.new("ScreenGui")
@@ -247,6 +246,11 @@ local function SetCursorVisual(Dragging)
 	end
 end
 
+local GuiService = game:GetService("GuiService")
+local HoverTargets = {}
+local HoverEvents = {}
+local DebugCursor = (getgenv and getgenv().AzurionDebug) and true or false
+
 local function RefreshCursor()
 	local Wanted = CursorRequests.Drag or CursorRequests.Hover
 	if Wanted and HasMouse and Azurion:IsRunning() then
@@ -256,32 +260,66 @@ local function RefreshCursor()
 			PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
 			UserInputService.MouseIconEnabled = false
 			CursorImage.Visible = true
-			CursorRender = RunService.RenderStepped:Connect(function()
-				local Location = UserInputService:GetMouseLocation()
-				CursorImage.Position = UDim2.new(0, Location.X, 0, Location.Y)
-			end)
+			if DebugCursor then print("[Azurion] cursor ON") end
 		end
 	elseif CursorActive then
 		CursorActive = false
 		CursorImage.Visible = false
-		if CursorRender then
-			CursorRender:Disconnect()
-			CursorRender = nil
-		end
 		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
+		if DebugCursor then print("[Azurion] cursor OFF") end
 	end
 end
 
-local function BindHoverCursor(Object, Icon)
+local function IsShown(Object)
+	local Current = Object
+	while Current and Current ~= Gui do
+		if Current:IsA("GuiObject") and not Current.Visible then
+			return false
+		end
+		Current = Current.Parent
+	end
+	return Current == Gui
+end
+
+-- Registra uma área "arrastável": hover detectado por eventos E por checagem de posição
+local function BindHoverCursor(Object)
+	table.insert(HoverTargets, Object)
 	AddConnection(Object.MouseEnter, function()
-		CursorRequests.Hover = Icon
-		RefreshCursor()
+		HoverEvents[Object] = true
 	end)
 	AddConnection(Object.MouseLeave, function()
-		if CursorRequests.Hover == Icon then
-			CursorRequests.Hover = nil
+		HoverEvents[Object] = nil
+	end)
+end
+
+-- Um único loop: acompanha o mouse, detecta hover e posiciona a UI do cursor
+if HasMouse then
+	AddConnection(RunService.RenderStepped, function()
+		local Mouse = UserInputService:GetMouseLocation()
+		local Inset = GuiService:GetGuiInset()
+		local Local = Mouse - Inset
+
+		local Hovering = false
+		for _, Object in ipairs(HoverTargets) do
+			if Object.Parent and IsShown(Object) then
+				local Pos, Size = Object.AbsolutePosition, Object.AbsoluteSize
+				local InsideLocal = Local.X >= Pos.X and Local.X <= Pos.X + Size.X and Local.Y >= Pos.Y and Local.Y <= Pos.Y + Size.Y
+				if InsideLocal or HoverEvents[Object] then
+					Hovering = true
+					break
+				end
+			end
 		end
-		RefreshCursor()
+
+		local NewHover = Hovering and true or nil
+		if CursorRequests.Hover ~= NewHover then
+			CursorRequests.Hover = NewHover
+			RefreshCursor()
+		end
+
+		if CursorActive then
+			CursorImage.Position = UDim2.new(0, Mouse.X, 0, Mouse.Y)
+		end
 	end)
 end
 
@@ -1128,7 +1166,7 @@ function Azurion:MakeWindow(WindowConfig)
 			RefreshCursor()
 		end
 	})
-	BindHoverCursor(ResizeHandle, true)
+	BindHoverCursor(ResizeHandle)
 
 	------------------------------------------------------------------ drag da janela
 	local DragStartPos, DragStartAbs
@@ -1155,7 +1193,7 @@ function Azurion:MakeWindow(WindowConfig)
 				RefreshCursor()
 			end
 		})
-		BindHoverCursor(DragPoint, true)
+		BindHoverCursor(DragPoint)
 	end
 
 	------------------------------------------------------------------ botão flutuante
@@ -1221,7 +1259,7 @@ function Azurion:MakeWindow(WindowConfig)
 			end
 		end
 	})
-	BindHoverCursor(FloatButton, true)
+	BindHoverCursor(FloatButton)
 
 	------------------------------------------------------------------ fechar / abrir / minimizar
 	AddConnection(CloseBtn.MouseButton1Up, function()
