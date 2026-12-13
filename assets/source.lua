@@ -25,7 +25,7 @@ local Azurion = {
 	ThemeObjects = {},
 	Connections = {},
 	Flags = {},
-	Version = "1.0.0",
+	Version = "1.0.5",
 	Themes = {
 		Default = {
 			Main = Color3.fromRGB(25, 25, 25),
@@ -1050,7 +1050,7 @@ function Azurion:MakeWindow(WindowConfig)
 	MakePointerDrag(ResizeHandle, {
 		Begin = function()
 			ResizeStart = CurrentSize
-			CursorRequests.Drag = "move-diagonal-2"
+			CursorRequests.Drag = true
 			RefreshCursor()
 		end,
 		Move = function(Delta)
@@ -1061,7 +1061,7 @@ function Azurion:MakeWindow(WindowConfig)
 			RefreshCursor()
 		end
 	})
-	BindHoverCursor(ResizeHandle, "move-diagonal-2")
+	BindHoverCursor(ResizeHandle, true)
 
 	------------------------------------------------------------------ drag da janela
 	local DragStartPos, DragStartAbs
@@ -1070,7 +1070,7 @@ function Azurion:MakeWindow(WindowConfig)
 			Begin = function()
 				DragStartPos = MainWindow.Position
 				DragStartAbs = MainWindow.AbsolutePosition
-				CursorRequests.Drag = "grab"
+				CursorRequests.Drag = true
 				RefreshCursor()
 			end,
 			Move = function(Delta)
@@ -1088,7 +1088,7 @@ function Azurion:MakeWindow(WindowConfig)
 				RefreshCursor()
 			end
 		})
-		BindHoverCursor(DragPoint, "grab")
+		BindHoverCursor(DragPoint, true)
 	end
 
 	------------------------------------------------------------------ botão flutuante
@@ -1128,7 +1128,7 @@ function Azurion:MakeWindow(WindowConfig)
 			FloatMoved = false
 			FloatStartPos = FloatButton.Position
 			FloatStartAbs = FloatButton.AbsolutePosition
-			CursorRequests.Drag = "grab"
+			CursorRequests.Drag = true
 			RefreshCursor()
 		end,
 		Move = function(Delta)
@@ -1154,7 +1154,7 @@ function Azurion:MakeWindow(WindowConfig)
 			end
 		end
 	})
-	BindHoverCursor(FloatButton, "grab")
+	BindHoverCursor(FloatButton, true)
 
 	------------------------------------------------------------------ fechar / abrir / minimizar
 	AddConnection(CloseBtn.MouseButton1Up, function()
