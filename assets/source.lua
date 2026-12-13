@@ -207,6 +207,10 @@ local CURSOR_IMAGES = {
 
 local GuiService = game:GetService("GuiService")
 local HasMouse = UserInputService.MouseEnabled
+-- Pixel size at 100%. The arrows start at the center of their 64px texture (they only use one
+-- quadrant); the DragDetector hands fill the whole texture, so they are drawn at half size.
+local CURSOR_SIZES = {far = 64, arrow = 64, hover = 32, drag = 32}
+local CursorScale = 1
 local CursorRequests = {}
 local CursorEnabled = true
 local CursorActive = false
@@ -226,17 +230,17 @@ CursorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 local CursorImage = Instance.new("ImageLabel")
 CursorImage.Name = "Cursor"
 CursorImage.BackgroundTransparency = 1
-CursorImage.Size = UDim2.new(0, 64, 0, 64) -- native size of Roblox's cursor textures (hotspot = center)
 CursorImage.AnchorPoint = Vector2.new(0.5, 0.5)
 CursorImage.ZIndex = 1000
 CursorImage.Visible = false
 CursorImage.Parent = CursorGui
 ProtectGui(CursorGui)
 
+-- Size of the arrow texture in pixels (64 = 100%); the other cursors scale with it
 function Azurion:SetCursorSize(Size)
 	Size = tonumber(Size)
 	if Size then
-		CursorImage.Size = UDim2.new(0, Size, 0, Size)
+		CursorScale = math.clamp(Size / 64, 0.25, 3)
 	end
 end
 
@@ -355,6 +359,8 @@ local function UpdateCursor()
 		PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
 	end
 	CursorImage.Image = CURSOR_IMAGES[Kind]
+	local Size = math.floor(CURSOR_SIZES[Kind] * CursorScale + 0.5)
+	CursorImage.Size = UDim2.fromOffset(Size, Size)
 	CursorImage.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
 	CursorImage.Visible = true
 	if UserInputService.MouseIconEnabled then
@@ -1219,6 +1225,9 @@ function Azurion:MakeWindow(WindowConfig)
 			WindowConfig[Key] = Saved[Key]
 		end
 	end
+	if type(Saved.CursorSize) == "number" then
+		CursorScale = math.clamp(Saved.CursorSize / 100, 0.5, 1.5)
+	end
 	if Saved.CustomCursor ~= nil then
 		CursorEnabled = Saved.CustomCursor
 	end
@@ -1409,6 +1418,12 @@ function Azurion:MakeWindow(WindowConfig)
 		CloseBtn
 	}), "Second")
 
+	-- The drag area does not cover the buttons; LayoutTopButtons sets its width
+	local DragPoint = SetProps(MakeElement("TFrame"), {
+		Active = true,
+		Name = "DragPoint"
+	})
+
 	-- Normal form: [ gear ][ - ][ compact ][ x ]      Compact form (small bar): [ expand ][ x ]
 	local function LayoutTopButtons()
 		local List = {}
@@ -1426,6 +1441,7 @@ function Azurion:MakeWindow(WindowConfig)
 		local Width = 35 * #List
 		TopButtons.Size = UDim2.new(0, Width, 0, 30)
 		TopButtons.Position = UDim2.new(1, -Width - 20, 0, 10)
+		DragPoint.Size = UDim2.new(1, -Width - 30, 0, 50)
 		for Index, Button in ipairs(List) do
 			Button.Visible = true
 			Button.Size = UDim2.new(1 / #List, 0, 1, 0)
@@ -1437,13 +1453,6 @@ function Azurion:MakeWindow(WindowConfig)
 		end
 	end
 	LayoutTopButtons()
-
-	-- The drag area does not cover the buttons (avoids the "grab" cursor over them)
-	local DragPoint = SetProps(MakeElement("TFrame"), {
-		Size = UDim2.new(1, WindowConfig.SettingsMenu and -170 or -135, 0, 50),
-		Active = true,
-		Name = "DragPoint"
-	})
 
 	local SidebarLabelHeight = WindowConfig.HidePremium and 14 or 13
 
@@ -3260,6 +3269,17 @@ end
 		Option("Custom cursor", "CustomCursor", CursorEnabled, function(Value)
 			CursorEnabled = Value
 		end)
+		Menu:AddSlider({
+			Name = "Cursor size",
+			Min = 50, Max = 150, Increment = 5, ValueName = "%",
+			Default = math.floor(CursorScale * 100 + 0.5),
+			Callback = function(Value)
+				if Ready then
+					CursorScale = Value / 100
+					Store("CursorSize", Value)
+				end
+			end
+		})
 		Ready = true
 		WindowConfig.Capturing = function()
 			return ToggleBind.Binding or os.clock() - ReboundAt < 0.1
