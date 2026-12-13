@@ -1,16 +1,18 @@
 --[[
-	Azurion UI  (baseada na Orion Library)
+	Azurion UI  (based on the Orion Library)
 
-	Principais mudanças em relação à Orion original:
-	  • Sem notificação de "UI Library Upgrade" e sem telemetria/analytics externa
-	  • Tecla de abrir/fechar = LeftAlt (configurável: ToggleKey)
-	  • Botão flutuante ao fechar no X (FloatingButton), arrastável no PC e no celular
-	  • Janela arrastável no celular (touch) + redimensionável (Resizable / SetSize)
-	  • Cursor real do mouse com os assets do Roblox (DragDetector Hover/Activated) ao passar/arrastar
-	  • Todos os ícones agora são Lucide (mesma fonte de ícones usada pelo Rayfield)
-	  • Barra de pesquisa nas abas
-	  • Novas funções: SetName / SetCallback / SetIcon / SetVisible / Destroy nos elementos,
-	    temas (AddTheme / SetTheme), Window:Toggle/Show/Hide/Minimize/SetSize/SetTitle e mais
+	Main changes compared to the original Orion:
+	  * No "UI Library Upgrade" notification and no external telemetry/analytics
+	  * Open/close key = LeftAlt (configurable: ToggleKey)
+	  * Three window buttons: Minimize (-> floating button), Compact (full window <-> small bar), Close (asks for confirmation)
+	  * Floating button is configurable: FloatingButton = {Enabled = true, Icon = "home" | "rbxassetid://..." | "rbxthumb://...", Size = 46, Position = UDim2}
+	  * Built-in pop-ups: Azurion:MakeNotification / Window:Notify (toasts) and Azurion:Dialog / Window:Dialog (confirm boxes)
+	  * Draggable window on mobile (touch) + resizable (Resizable / SetSize)
+	  * Real mouse cursor with Roblox's own assets (DragDetector Hover/Activated) while hovering/dragging
+	  * Icons accept Lucide names, numeric ids and any Roblox URL (rbxassetid://, rbxthumb://, rbxasset://, ...)
+	  * Tab search bar
+	  * New functions: SetName / SetCallback / SetIcon / SetVisible / Destroy on elements,
+	    themes (AddTheme / SetTheme), Window:Toggle/Show/Hide/Minimize/Compact/SetSize/SetTitle and more
 ]]
 
 local UserInputService = game:GetService("UserInputService")
@@ -58,7 +60,7 @@ local Azurion = {
 }
 
 --------------------------------------------------------------------------------
--- Ícones Lucide (mesma fonte do Rayfield, fixada num commit para não mudar sozinha)
+-- Lucide icons (same source as Rayfield, pinned to a commit so it never changes by itself)
 --------------------------------------------------------------------------------
 local ICON_COMMIT = "357610d89acdf0652551cbb204e4bddfafc5350e"
 local ICON_SOURCE = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. ICON_COMMIT .. "/icons.lua"
@@ -71,7 +73,7 @@ do
 	if Success and type(Result) == "table" and type(Result["48px"]) == "table" then
 		Icons = Result["48px"]
 	else
-		warn("[Azurion UI] Falha ao carregar os ícones Lucide: " .. tostring(Result))
+		warn("[Azurion UI] Failed to load Lucide icons: " .. tostring(Result))
 	end
 end
 
@@ -93,7 +95,7 @@ local function GetIcon(Name)
 	}
 end
 
--- Aplica um ícone (nome Lucide, id numérico ou url/asset) em um ImageLabel/ImageButton
+-- Applies an icon (Lucide name, numeric id or any Roblox URL/asset) to an ImageLabel/ImageButton
 local function ApplyIcon(Object, Icon)
 	if Icon == nil or Icon == "" or Icon == 0 or Icon == false then
 		Object.Image = ""
@@ -107,7 +109,7 @@ local function ApplyIcon(Object, Icon)
 		Object.ImageRectSize = ZeroVector
 		return
 	end
-	-- Qualquer URL/asset do Roblox: rbxassetid://, rbxasset://, rbxthumb://, rbxgameasset://, http(s)://, etc.
+	-- Any Roblox URL/asset: rbxassetid://, rbxasset://, rbxthumb://, rbxgameasset://, http(s)://, etc.
 	if type(Icon) == "string" and string.match(Icon, "^%s*%a[%w%+%.%-]*://") then
 		Object.Image = (string.gsub(Icon, "^%s+", ""))
 		Object.ImageRectOffset = ZeroVector
@@ -127,7 +129,7 @@ local function ApplyIcon(Object, Icon)
 		Object.ImageRectSize = ZeroVector
 		return
 	end
-	warn("[Azurion UI] Ícone Lucide não encontrado: \"" .. tostring(Icon) .. "\"")
+	warn("[Azurion UI] Icon not found: \"" .. tostring(Icon) .. "\"")
 	Object.Image = ""
 end
 
@@ -183,9 +185,9 @@ local function AddConnection(Signal, Function)
 end
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Cursor de arrastar: usa o cursor REAL do mouse (UserInputService.MouseIcon) com os assets do Roblox
---   DragDetector/HoverCursor.png     -> arrastável (sem arrastar)
---   DragDetector/ActivatedCursor.png -> arrastando
+-- Drag cursor: uses the REAL mouse cursor (UserInputService.MouseIcon) with Roblox's own assets
+--   DragDetector/HoverCursor.png     -> draggable (not dragging yet)
+--   DragDetector/ActivatedCursor.png -> dragging
 --------------------------------------------------------------------------------
 local HOVER_CURSOR = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png"
 local ACTIVATED_CURSOR = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png"
@@ -194,9 +196,10 @@ local HasMouse = UserInputService.MouseEnabled
 local CursorRequests = {}
 local CursorActive = false
 local PreviousMouseIcon = ""
+local PreviousMouseIconEnabled = true
 local CurrentCursorIcon = nil
 
--- Compatibilidade: o cursor agora é o do próprio Roblox (tamanho nativo da imagem)
+-- Compatibility: the cursor is now Roblox's own (native image size), so this does nothing
 function Azurion:SetCursorSize(Size)
 end
 
@@ -205,23 +208,46 @@ local HoverTargets = {}
 local HoverEvents = {}
 local DebugCursor = (getgenv and getgenv().AzurionDebug) and true or false
 
+local CURSOR_STEP = "AzurionCursorStep"
+
 local function RefreshCursor()
 	local Wanted = CursorRequests.Drag or CursorRequests.Hover
 	if Wanted and HasMouse and Azurion:IsRunning() then
 		if not CursorActive then
 			CursorActive = true
 			PreviousMouseIcon = UserInputService.MouseIcon
+			PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
 			if DebugCursor then print("[Azurion] cursor ON") end
 		end
 		CurrentCursorIcon = CursorRequests.Drag and ACTIVATED_CURSOR or HOVER_CURSOR
+		UserInputService.MouseIconEnabled = true
 		UserInputService.MouseIcon = CurrentCursorIcon
 	elseif CursorActive then
 		CursorActive = false
 		CurrentCursorIcon = nil
 		UserInputService.MouseIcon = PreviousMouseIcon
+		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
 		if DebugCursor then print("[Azurion] cursor OFF") end
 	end
 end
+
+-- The game may keep resetting MouseIcon every frame. We re-apply ours at the very end of
+-- each render step and instantly whenever the property changes, so it always wins while hovering our UI.
+local function ForceCursor()
+	if CursorActive and CurrentCursorIcon then
+		if UserInputService.MouseIcon ~= CurrentCursorIcon then
+			UserInputService.MouseIcon = CurrentCursorIcon
+		end
+		if not UserInputService.MouseIconEnabled then
+			UserInputService.MouseIconEnabled = true
+		end
+	end
+end
+
+pcall(function() RunService:UnbindFromRenderStep(CURSOR_STEP) end)
+pcall(function() RunService:BindToRenderStep(CURSOR_STEP, Enum.RenderPriority.Last.Value, ForceCursor) end)
+AddConnection(UserInputService:GetPropertyChangedSignal("MouseIcon"), ForceCursor)
+AddConnection(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), ForceCursor)
 
 local function IsShown(Object)
 	local Current = Object
@@ -234,7 +260,7 @@ local function IsShown(Object)
 	return Current == Gui
 end
 
--- Registra uma área "arrastável": hover detectado por eventos E por checagem de posição
+-- Registers a "draggable" area: hover is detected by events AND by position check
 local function BindHoverCursor(Object)
 	table.insert(HoverTargets, Object)
 	AddConnection(Object.MouseEnter, function()
@@ -245,7 +271,7 @@ local function BindHoverCursor(Object)
 	end)
 end
 
--- Um único loop: acompanha o mouse e detecta hover (o cursor é o MouseIcon real do Roblox)
+-- A single loop: tracks the mouse and detects hover (the cursor is Roblox's real MouseIcon)
 if HasMouse then
 	AddConnection(RunService.RenderStepped, function()
 		local Mouse = UserInputService:GetMouseLocation()
@@ -270,23 +296,21 @@ if HasMouse then
 			RefreshCursor()
 		end
 
-		-- se o jogo trocar o MouseIcon, reaplica o nosso enquanto estiver sobre a UI
-		if CursorActive and CurrentCursorIcon and UserInputService.MouseIcon ~= CurrentCursorIcon then
-			UserInputService.MouseIcon = CurrentCursorIcon
-		end
+		ForceCursor()
 	end)
 end
 
 Gui.Destroying:Connect(function()
 	CursorRequests = {}
 	RefreshCursor()
+	pcall(function() RunService:UnbindFromRenderStep(CURSOR_STEP) end)
 	for _, Connection in next, Azurion.Connections do
 		pcall(function() Connection:Disconnect() end)
 	end
 end)
 
 --------------------------------------------------------------------------------
--- Arrastar/redimensionar (mouse + touch, movimento instantâneo)
+-- Drag/resize (mouse + touch, instant movement)
 --------------------------------------------------------------------------------
 -- Callbacks: Begin(StartPos), Move(Delta, CurrentPos), End()
 local function MakePointerDrag(Handle, Callbacks)
@@ -339,7 +363,7 @@ local function MakePointerDrag(Handle, Callbacks)
 end
 
 --------------------------------------------------------------------------------
--- Utilidades
+-- Utilities
 --------------------------------------------------------------------------------
 local function Create(Name, Properties, Children)
 	local Object = Instance.new(Name)
@@ -452,7 +476,7 @@ local function LoadCfg(Config)
 				end
 			end)
 		else
-			warn("[Azurion UI] Config Loader - não encontrei a flag ", a, b)
+			warn("[Azurion UI] Config Loader - flag not found ", a, b)
 		end
 	end
 end
@@ -488,7 +512,7 @@ local function CheckKey(Table, Key)
 end
 
 --------------------------------------------------------------------------------
--- Elementos base
+-- Base elements
 --------------------------------------------------------------------------------
 CreateElement("Corner", function(Scale, Offset)
 	return Create("UICorner", {
@@ -565,7 +589,7 @@ CreateElement("ScrollFrame", function(Color, Width)
 	})
 end)
 
--- "Image" aceita nome Lucide, id numérico ou url
+-- "Image" accepts a Lucide name, numeric id or URL
 CreateElement("Image", function(ImageID)
 	local ImageNew = Create("ImageLabel", {
 		BackgroundTransparency = 1
@@ -596,7 +620,7 @@ CreateElement("Label", function(Text, TextSize, Transparency)
 end)
 
 --------------------------------------------------------------------------------
--- Notificações
+-- Notifications (toast pop-ups)
 --------------------------------------------------------------------------------
 local NotificationHolder = SetProps(SetChildren(MakeElement("TFrame"), {
 	SetProps(MakeElement("List"), {
@@ -622,9 +646,9 @@ local NotificationTypes = {
 function Azurion:MakeNotification(NotificationConfig)
 	task.spawn(function()
 		NotificationConfig = NotificationConfig or {}
-		NotificationConfig.Name = NotificationConfig.Name or "Notificação"
-		NotificationConfig.Content = NotificationConfig.Content or "Teste"
-		NotificationConfig.Time = NotificationConfig.Time or 15
+		NotificationConfig.Name = NotificationConfig.Name or "Notification"
+		NotificationConfig.Content = NotificationConfig.Content or "Test"
+		NotificationConfig.Time = NotificationConfig.Time or 5
 
 		local Style = NotificationTypes[NotificationConfig.Type or ""]
 		local IconName = NotificationConfig.Image or (Style and Style.Icon) or "bell"
@@ -690,7 +714,196 @@ function Azurion:MakeNotification(NotificationConfig)
 end
 
 --------------------------------------------------------------------------------
--- API global (temas / configs)
+-- Dialog (confirmation pop-up)
+--   Azurion:Dialog({
+--       Title = "Close?", Content = "Are you sure?",
+--       Buttons = {{Name = "Cancel"}, {Name = "Close", Style = "Danger", Callback = function() end}}
+--   })
+--------------------------------------------------------------------------------
+function Azurion:Dialog(DialogConfig)
+	DialogConfig = DialogConfig or {}
+	local Theme = CurrentTheme()
+	local Buttons = DialogConfig.Buttons
+	if type(Buttons) ~= "table" or #Buttons == 0 then
+		Buttons = {{Name = "OK"}}
+	end
+
+	local Dialog = {}
+	local Closed = false
+
+	local Overlay = SetProps(MakeElement("Frame", Color3.fromRGB(0, 0, 0)), {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Active = true,
+		ZIndex = 200,
+		Parent = Gui,
+		Name = "AzurionDialog"
+	})
+
+	local Box = SetChildren(SetProps(MakeElement("RoundFrame", Theme.Main, 0, 12), {
+		Size = UDim2.new(1, -40, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, 14),
+		BackgroundTransparency = 1,
+		Parent = Overlay,
+		Name = "Box"
+	}), {
+		Create("UISizeConstraint", {MaxSize = Vector2.new(330, math.huge)}),
+		MakeElement("Stroke", Theme.Stroke, 1),
+		MakeElement("Padding", 16, 16, 16, 16),
+		MakeElement("List", 0, 10)
+	})
+
+	local Stroke = Box:FindFirstChildOfClass("UIStroke")
+	if Stroke then
+		Stroke.Transparency = 1
+	end
+
+	SetProps(MakeElement("Label", DialogConfig.Title or "Confirm", 16), {
+		Size = UDim2.new(1, 0, 0, 20),
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Theme.Text,
+		LayoutOrder = 1,
+		TextTransparency = 1,
+		Parent = Box,
+		Name = "Title"
+	})
+
+	SetProps(MakeElement("Label", DialogConfig.Content or "", 14), {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Font = Enum.Font.GothamSemibold,
+		TextColor3 = Theme.TextDark,
+		TextWrapped = true,
+		LayoutOrder = 2,
+		TextTransparency = 1,
+		Parent = Box,
+		Name = "Content"
+	})
+
+	local Row = SetChildren(SetProps(MakeElement("TFrame"), {
+		Size = UDim2.new(1, 0, 0, 34),
+		LayoutOrder = 3,
+		Parent = Box,
+		Name = "Buttons"
+	}), {
+		SetProps(MakeElement("List", 0, 8), {
+			FillDirection = Enum.FillDirection.Horizontal,
+			HorizontalAlignment = Enum.HorizontalAlignment.Right,
+			VerticalAlignment = Enum.VerticalAlignment.Center
+		})
+	})
+
+	local Fade = {}
+
+	function Dialog:Close()
+		if Closed then
+			return
+		end
+		Closed = true
+		TweenService:Create(Overlay, TweenInfo.new(0.18, Enum.EasingStyle.Quint), {BackgroundTransparency = 1}):Play()
+		TweenService:Create(Box, TweenInfo.new(0.18, Enum.EasingStyle.Quint), {BackgroundTransparency = 1, Position = UDim2.new(0.5, 0, 0.5, 14)}):Play()
+		for _, Object in ipairs(Box:GetDescendants()) do
+			if Object:IsA("TextLabel") then
+				TweenService:Create(Object, TweenInfo.new(0.15), {TextTransparency = 1}):Play()
+			elseif Object:IsA("Frame") and Object ~= Row then
+				TweenService:Create(Object, TweenInfo.new(0.15), {BackgroundTransparency = 1}):Play()
+			elseif Object:IsA("UIStroke") then
+				TweenService:Create(Object, TweenInfo.new(0.15), {Transparency = 1}):Play()
+			end
+		end
+		task.delay(0.2, function()
+			pcall(function() Overlay:Destroy() end)
+		end)
+	end
+
+	function Dialog:IsOpen()
+		return not Closed and Overlay.Parent ~= nil
+	end
+
+	for Index, ButtonConfig in ipairs(Buttons) do
+		local Style = ButtonConfig.Style
+		local Background, TextColor = Theme.Second, Theme.Text
+		if Style == "Danger" then
+			Background, TextColor = Color3.fromRGB(220, 70, 70), Color3.fromRGB(255, 255, 255)
+		elseif Style == "Primary" then
+			Background, TextColor = Theme.Text, Theme.Main
+		end
+
+		local Label = SetProps(MakeElement("Label", ButtonConfig.Name or "OK", 14), {
+			Size = UDim2.new(1, 0, 1, 0),
+			Font = Enum.Font.GothamBold,
+			TextColor3 = TextColor,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			TextTransparency = 1,
+			Name = "Label"
+		})
+		local Click = SetProps(MakeElement("Button"), {
+			Size = UDim2.new(1, 0, 1, 0),
+			Name = "Click"
+		})
+		local Button = SetChildren(SetProps(MakeElement("RoundFrame", Background, 0, 8), {
+			Size = UDim2.new(0, math.max(84, #(ButtonConfig.Name or "OK") * 9 + 28), 0, 32),
+			BackgroundTransparency = 1,
+			LayoutOrder = Index,
+			Parent = Row,
+			Name = "Button"
+		}), {
+			MakeElement("Stroke", Theme.Stroke, 1),
+			Label,
+			Click
+		})
+		local ButtonStroke = Button:FindFirstChildOfClass("UIStroke")
+		if ButtonStroke then
+			ButtonStroke.Transparency = 1
+			table.insert(Fade, {ButtonStroke, "Transparency", 0})
+		end
+		table.insert(Fade, {Button, "BackgroundTransparency", 0})
+		table.insert(Fade, {Label, "TextTransparency", 0})
+
+		Click.MouseEnter:Connect(function()
+			if not Closed then
+				TweenService:Create(Button, TweenInfo.new(0.12), {BackgroundTransparency = 0.18}):Play()
+			end
+		end)
+		Click.MouseLeave:Connect(function()
+			if not Closed then
+				TweenService:Create(Button, TweenInfo.new(0.12), {BackgroundTransparency = 0}):Play()
+			end
+		end)
+		Click.MouseButton1Click:Connect(function()
+			if Closed then
+				return
+			end
+			Dialog:Close()
+			if type(ButtonConfig.Callback) == "function" then
+				task.spawn(ButtonConfig.Callback)
+			end
+		end)
+	end
+
+	-- open animation
+	TweenService:Create(Overlay, TweenInfo.new(0.2, Enum.EasingStyle.Quint), {BackgroundTransparency = 0.55}):Play()
+	TweenService:Create(Box, TweenInfo.new(0.25, Enum.EasingStyle.Quint), {BackgroundTransparency = 0, Position = UDim2.new(0.5, 0, 0.5, 0)}):Play()
+	if Stroke then
+		TweenService:Create(Stroke, TweenInfo.new(0.25), {Transparency = 0}):Play()
+	end
+	for _, Name in ipairs({"Title", "Content"}) do
+		local Object = Box:FindFirstChild(Name)
+		if Object then
+			TweenService:Create(Object, TweenInfo.new(0.25), {TextTransparency = 0}):Play()
+		end
+	end
+	for _, Item in ipairs(Fade) do
+		TweenService:Create(Item[1], TweenInfo.new(0.25), {[Item[2]] = Item[3]}):Play()
+	end
+
+	return Dialog
+end
+
+--------------------------------------------------------------------------------
+-- Global API (themes / configs)
 --------------------------------------------------------------------------------
 function Azurion:Init()
 	if Azurion.SaveCfg and CanUseFiles then
@@ -698,8 +911,8 @@ function Azurion:Init()
 			if isfile(Azurion.Folder .. "/" .. game.GameId .. ".txt") then
 				LoadCfg(readfile(Azurion.Folder .. "/" .. game.GameId .. ".txt"))
 				Azurion:MakeNotification({
-					Name = "Configuração",
-					Content = "Configuração carregada automaticamente para o jogo " .. game.GameId .. ".",
+					Name = "Configuration",
+					Content = "Configuration loaded automatically for game " .. game.GameId .. ".",
 					Type = "Success",
 					Time = 5
 				})
@@ -718,7 +931,7 @@ end
 
 function Azurion:SetTheme(Name)
 	if not Azurion.Themes[Name] then
-		warn("[Azurion UI] Tema não existe: " .. tostring(Name))
+		warn("[Azurion UI] Theme does not exist: " .. tostring(Name))
 		return
 	end
 	Azurion.SelectedTheme = Name
@@ -746,11 +959,12 @@ function Azurion:Destroy()
 end
 
 --------------------------------------------------------------------------------
--- Janela
+-- Window
 --------------------------------------------------------------------------------
 function Azurion:MakeWindow(WindowConfig)
 	local FirstTab = true
-	local Minimized = false
+	local Compact = false
+	local HiddenByButton = false
 	local Loaded = false
 	local UIHidden = false
 	local Tabs = {}
@@ -770,12 +984,36 @@ function Azurion:MakeWindow(WindowConfig)
 	WindowConfig.ShowIcon = WindowConfig.ShowIcon or false
 	WindowConfig.Icon = WindowConfig.Icon or "layout-dashboard"
 	WindowConfig.IntroIcon = WindowConfig.IntroIcon or "gem"
-	WindowConfig.SearchPlaceholder = WindowConfig.SearchPlaceholder or "Pesquisar aba..."
-	WindowConfig.NoResultsText = WindowConfig.NoResultsText or "Nenhuma aba encontrada"
-	if WindowConfig.FloatingButton == nil then
-		WindowConfig.FloatingButton = true
+	WindowConfig.SearchPlaceholder = WindowConfig.SearchPlaceholder or "Search tabs..."
+	WindowConfig.NoResultsText = WindowConfig.NoResultsText or "No tabs found"
+	-- FloatingButton accepts a boolean OR a table: {Enabled = true, Icon = "home", Size = 46, Position = UDim2}
+	-- Icon can be a Lucide name, a number, or any Roblox URL (rbxassetid://, rbxthumb://, rbxasset://, ...)
+	local FloatConfig = {Enabled = true, Icon = nil, Size = 46, Position = UDim2.new(0, 40, 0.5, 0)}
+	if type(WindowConfig.FloatingButton) == "table" then
+		local Given = WindowConfig.FloatingButton
+		if Given.Enabled ~= nil then
+			FloatConfig.Enabled = Given.Enabled and true or false
+		end
+		FloatConfig.Icon = Given.Icon
+		FloatConfig.Size = tonumber(Given.Size) or FloatConfig.Size
+		if typeof(Given.Position) == "UDim2" then
+			FloatConfig.Position = Given.Position
+		end
+	elseif WindowConfig.FloatingButton ~= nil then
+		FloatConfig.Enabled = WindowConfig.FloatingButton and true or false
 	end
-	WindowConfig.FloatingButtonIcon = WindowConfig.FloatingButtonIcon or "layout-dashboard"
+	if WindowConfig.FloatingButtonIcon ~= nil then
+		FloatConfig.Icon = WindowConfig.FloatingButtonIcon
+	end
+	FloatConfig.Icon = FloatConfig.Icon or "layout-dashboard"
+	WindowConfig.FloatingButton = FloatConfig.Enabled
+	WindowConfig.FloatingButtonIcon = FloatConfig.Icon
+	if WindowConfig.ConfirmClose == nil then
+		WindowConfig.ConfirmClose = true
+	end
+	if WindowConfig.Notifications == nil then
+		WindowConfig.Notifications = true
+	end
 	if WindowConfig.Resizable == nil then
 		WindowConfig.Resizable = true
 	end
@@ -783,13 +1021,13 @@ function Azurion:MakeWindow(WindowConfig)
 		WindowConfig.Draggable = true
 	end
 
-	-- Tecla para abrir/fechar (padrão: LeftAlt). Aceita Enum.KeyCode ou o nome ("LeftAlt")
+	-- Open/close key (default: LeftAlt). Accepts an Enum.KeyCode or its name ("LeftAlt")
 	local ToggleKey = WindowConfig.ToggleKey or Enum.KeyCode.LeftAlt
 	if type(ToggleKey) == "string" then
 		ToggleKey = Enum.KeyCode[ToggleKey] or Enum.KeyCode.LeftAlt
 	end
 
-	-- Tamanhos
+	-- Sizes
 	local function ToVector(Value, Default)
 		if typeof(Value) == "Vector2" then
 			return Value
@@ -819,7 +1057,7 @@ function Azurion:MakeWindow(WindowConfig)
 	end
 
 	local CurrentSize = ClampSize(ToVector(WindowConfig.Size, Vector2.new(615, 344)))
-	-- Em telas pequenas (celular) a janela inicial nunca passa do tamanho da tela
+	-- On small screens (phones) the initial window never exceeds the screen size
 	do
 		local Screen = ScreenSize()
 		CurrentSize = Vector2.new(math.min(CurrentSize.X, Screen.X - 10), math.min(CurrentSize.Y, Screen.Y - 10))
@@ -859,7 +1097,7 @@ function Azurion:MakeWindow(WindowConfig)
 		Parent = TabHolder
 	}), "TextDark")
 
-	-- Barra de pesquisa das abas
+	-- Tab search bar
 	local SearchBox = AddThemeObject(Create("TextBox", {
 		Size = UDim2.new(1, -50, 1, 0),
 		Position = UDim2.new(0, 28, 0, 0),
@@ -925,33 +1163,89 @@ function Azurion:MakeWindow(WindowConfig)
 	end)
 
 	------------------------------------------------------------------ topbar
-	local CloseBtn = SetChildren(SetProps(MakeElement("Button"), {
-		Size = UDim2.new(0.5, 0, 1, 0),
-		Position = UDim2.new(0.5, 0, 0, 0),
-		BackgroundTransparency = 1
-	}), {
-		AddThemeObject(SetProps(MakeElement("Image", "x"), {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.new(0.5, 0, 0.5, 0),
-			Size = UDim2.new(0, 16, 0, 16)
-		}), "Text")
-	})
+	local function MakeTopButton(IconName)
+		return SetChildren(SetProps(MakeElement("Button"), {
+			Size = UDim2.new(1 / 3, 0, 1, 0),
+			BackgroundTransparency = 1
+		}), {
+			AddThemeObject(SetProps(MakeElement("Image", IconName), {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0.5, 0, 0.5, 0),
+				Size = UDim2.new(0, 16, 0, 16),
+				Name = "Ico"
+			}), "Text")
+		})
+	end
 
-	local MinimizeBtn = SetChildren(SetProps(MakeElement("Button"), {
-		Size = UDim2.new(0.5, 0, 1, 0),
-		BackgroundTransparency = 1
-	}), {
-		AddThemeObject(SetProps(MakeElement("Image", "minus"), {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.new(0.5, 0, 0.5, 0),
-			Size = UDim2.new(0, 16, 0, 16),
-			Name = "Ico"
-		}), "Text")
-	})
+	local function PickIcon(...)
+		for _, Name in ipairs({...}) do
+			if GetIcon(Name) then
+				return Name
+			end
+		end
+		return (...)
+	end
+	local CompactIcon = PickIcon("minimize-2", "shrink", "chevrons-up", "minus")
+	local ExpandIcon = PickIcon("maximize-2", "expand", "maximize", "chevrons-down")
 
-	-- A área de arrastar não cobre os botões (evita cursor "grab" em cima do X)
+	local MinimizeBtn = MakeTopButton("minus")        -- hides the window (floating button / toggle key brings it back)
+	local CompactBtn = MakeTopButton(CompactIcon)    -- full window <-> small bar
+	local CloseBtn = MakeTopButton("x")               -- asks for confirmation, then closes for real
+
+	local DividerA = AddThemeObject(SetProps(MakeElement("Frame"), {
+		Size = UDim2.new(0, 1, 1, 0),
+		Position = UDim2.new(1 / 3, 0, 0, 0)
+	}), "Stroke")
+	local DividerB = AddThemeObject(SetProps(MakeElement("Frame"), {
+		Size = UDim2.new(0, 1, 1, 0),
+		Position = UDim2.new(2 / 3, 0, 0, 0)
+	}), "Stroke")
+
+	local TopButtons = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 7), {
+		Size = UDim2.new(0, 105, 0, 30),
+		Position = UDim2.new(1, -125, 0, 10),
+		Name = "TopButtons"
+	}), {
+		AddThemeObject(MakeElement("Stroke"), "Stroke"),
+		DividerA,
+		DividerB,
+		MinimizeBtn,
+		CompactBtn,
+		CloseBtn
+	}), "Second")
+
+	-- Normal form: [ - ][ compact ][ x ]      Compact form (small bar): [ expand ][ x ]
+	local function LayoutTopButtons()
+		if Compact then
+			MinimizeBtn.Visible = false
+			DividerB.Visible = false
+			TopButtons.Size = UDim2.new(0, 70, 0, 30)
+			TopButtons.Position = UDim2.new(1, -90, 0, 10)
+			CompactBtn.Size = UDim2.new(0.5, 0, 1, 0)
+			CompactBtn.Position = UDim2.new(0, 0, 0, 0)
+			CloseBtn.Size = UDim2.new(0.5, 0, 1, 0)
+			CloseBtn.Position = UDim2.new(0.5, 0, 0, 0)
+			DividerA.Position = UDim2.new(0.5, 0, 0, 0)
+		else
+			MinimizeBtn.Visible = true
+			DividerB.Visible = true
+			TopButtons.Size = UDim2.new(0, 105, 0, 30)
+			TopButtons.Position = UDim2.new(1, -125, 0, 10)
+			MinimizeBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+			MinimizeBtn.Position = UDim2.new(0, 0, 0, 0)
+			CompactBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+			CompactBtn.Position = UDim2.new(1 / 3, 0, 0, 0)
+			CloseBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+			CloseBtn.Position = UDim2.new(2 / 3, 0, 0, 0)
+			DividerA.Position = UDim2.new(1 / 3, 0, 0, 0)
+			DividerB.Position = UDim2.new(2 / 3, 0, 0, 0)
+		end
+	end
+	LayoutTopButtons()
+
+	-- The drag area does not cover the buttons (avoids the "grab" cursor over them)
 	local DragPoint = SetProps(MakeElement("TFrame"), {
-		Size = UDim2.new(1, -100, 0, 50),
+		Size = UDim2.new(1, -135, 0, 50),
 		Active = true,
 		Name = "DragPoint"
 	})
@@ -1045,18 +1339,7 @@ function Azurion:MakeWindow(WindowConfig)
 		}), {
 			WindowName,
 			WindowTopBarLine,
-			AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 7), {
-				Size = UDim2.new(0, 70, 0, 30),
-				Position = UDim2.new(1, -90, 0, 10)
-			}), {
-				AddThemeObject(MakeElement("Stroke"), "Stroke"),
-				AddThemeObject(SetProps(MakeElement("Frame"), {
-					Size = UDim2.new(0, 1, 1, 0),
-					Position = UDim2.new(0.5, 0, 0, 0)
-				}), "Stroke"),
-				CloseBtn,
-				MinimizeBtn
-			}), "Second"),
+			TopButtons,
 		}),
 		DragPoint,
 		WindowStuff
@@ -1094,7 +1377,7 @@ function Azurion:MakeWindow(WindowConfig)
 
 	local function SetWindowSize(Size, Instant)
 		CurrentSize = ClampSize(Size)
-		if Minimized then
+		if Compact then
 			return
 		end
 		if Instant == false then
@@ -1121,7 +1404,7 @@ function Azurion:MakeWindow(WindowConfig)
 	})
 	BindHoverCursor(ResizeHandle)
 
-	------------------------------------------------------------------ drag da janela
+	------------------------------------------------------------------ window drag
 	local DragStartPos, DragStartAbs
 	if WindowConfig.Draggable then
 		MakePointerDrag(DragPoint, {
@@ -1149,35 +1432,61 @@ function Azurion:MakeWindow(WindowConfig)
 		BindHoverCursor(DragPoint)
 	end
 
-	------------------------------------------------------------------ botão flutuante
+	------------------------------------------------------------------ floating button
 	local FloatButton = SetChildren(SetProps(MakeElement("RoundFrame", CurrentTheme().Second, 1, 0), {
-		Size = UDim2.new(0, 46, 0, 46),
+		Size = UDim2.new(0, FloatConfig.Size, 0, FloatConfig.Size),
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.new(0, 40, 0.5, 0),
+		Position = FloatConfig.Position,
 		Active = true,
 		Visible = false,
 		Parent = Gui,
 		Name = "FloatingButton"
 	}), {
 		AddThemeObject(MakeElement("Stroke"), "Stroke"),
-		AddThemeObject(SetProps(MakeElement("Image", WindowConfig.FloatingButtonIcon), {
-			Size = UDim2.new(0, 24, 0, 24),
+		-- Lucide icon (tinted with the theme)
+		AddThemeObject(SetProps(MakeElement("Image", "layout-dashboard"), {
+			Size = UDim2.new(0.52, 0, 0.52, 0),
 			AnchorPoint = Vector2.new(0.5, 0.5),
 			Position = UDim2.new(0.5, 0, 0.5, 0),
 			Name = "Ico"
-		}), "Text")
+		}), "Text"),
+		-- Any other image (rbxassetid://, rbxthumb://, number...) keeps its own colors
+		SetChildren(SetProps(MakeElement("Image", ""), {
+			Size = UDim2.new(1, -8, 1, -8),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 0.5, 0),
+			Visible = false,
+			Name = "Pic"
+		}), {
+			MakeElement("Corner", 1)
+		})
 	})
 	AddThemeObject(FloatButton, "Second")
 
-	local function SetHidden(State, FromClose)
+	local function SetFloatIcon(Icon)
+		local IsLucide = type(Icon) == "string" and GetIcon(Icon) ~= nil
+		if IsLucide then
+			ApplyIcon(FloatButton.Ico, Icon)
+			FloatButton.Ico.Visible = true
+			FloatButton.Pic.Visible = false
+		else
+			ApplyIcon(FloatButton.Pic, Icon)
+			FloatButton.Pic.Visible = true
+			FloatButton.Ico.Visible = false
+		end
+	end
+	SetFloatIcon(FloatConfig.Icon)
+
+	local function SetHidden(State, FromButton)
 		UIHidden = State
+		HiddenByButton = State and FromButton == true
 		MainWindow.Visible = not State
 		if State then
 			CursorRequests.Hover = nil
 			CursorRequests.Drag = nil
 			RefreshCursor()
 		end
-		FloatButton.Visible = State and FromClose == true and WindowConfig.FloatingButton
+		FloatButton.Visible = HiddenByButton and WindowConfig.FloatingButton
 	end
 
 	local FloatMoved, FloatStartPos, FloatStartAbs = false, nil, nil
@@ -1214,18 +1523,51 @@ function Azurion:MakeWindow(WindowConfig)
 	})
 	BindHoverCursor(FloatButton)
 
-	------------------------------------------------------------------ fechar / abrir / minimizar
-	AddConnection(CloseBtn.MouseButton1Up, function()
+	------------------------------------------------------------------ minimize / compact / close
+	local function Toast(Config)
+		if WindowConfig.Notifications then
+			Azurion:MakeNotification(Config)
+		end
+	end
+
+	-- "-" : hides the window. The floating button (if enabled) or the toggle key brings it back.
+	local function DoMinimize()
 		SetHidden(true, true)
-		local Hint = WindowConfig.FloatingButton and "Toque no botão flutuante ou pressione " or "Pressione "
-		Azurion:MakeNotification({
-			Name = "Interface oculta",
-			Content = Hint .. ToggleKey.Name .. " para reabrir a interface.",
+		local Hint = WindowConfig.FloatingButton and "Tap the floating button or press " or "Press "
+		Toast({
+			Name = "Interface minimized",
+			Content = Hint .. ToggleKey.Name .. " to open it again.",
 			Type = "Info",
-			Time = 5
+			Time = 4
 		})
+	end
+
+	local CloseDialog
+	local function DoClose()
 		WindowConfig.CloseCallback()
-	end)
+		Azurion:Destroy()
+	end
+
+	local function AskClose()
+		if not WindowConfig.ConfirmClose then
+			DoClose()
+			return
+		end
+		if CloseDialog and CloseDialog:IsOpen() then
+			return
+		end
+		CloseDialog = Azurion:Dialog({
+			Title = "Close " .. WindowConfig.Name .. "?",
+			Content = "The interface will be closed completely. You will need to run the script again to open it.",
+			Buttons = {
+				{Name = "Cancel"},
+				{Name = "Close", Style = "Danger", Callback = DoClose}
+			}
+		})
+	end
+
+	AddConnection(MinimizeBtn.MouseButton1Up, DoMinimize)
+	AddConnection(CloseBtn.MouseButton1Up, AskClose)
 
 	AddConnection(UserInputService.InputBegan, function(Input)
 		if Input.KeyCode == ToggleKey and Loaded and not UserInputService:GetFocusedTextBox() then
@@ -1233,36 +1575,38 @@ function Azurion:MakeWindow(WindowConfig)
 		end
 	end)
 
-	local function SetMinimized(State)
-		if State == Minimized then
+	-- compact: the full window <-> the small bar (title + expand + close)
+	local function SetCompact(State)
+		if State == Compact then
 			return
 		end
-		Minimized = State
-		if Minimized then
+		Compact = State
+		LayoutTopButtons()
+		if Compact then
 			ResizeHandle.Visible = false
 			WindowTopBarLine.Visible = false
-			ApplyIcon(MinimizeBtn.Ico, "maximize-2")
+			ApplyIcon(CompactBtn.Ico, ExpandIcon)
 			TweenService:Create(MainWindow, TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, math.max(WindowName.TextBounds.X + 140, 200), 0, 50)}):Play()
 			task.delay(0.1, function()
-				if Minimized then
+				if Compact then
 					WindowStuff.Visible = false
 				end
 			end)
 		else
 			WindowStuff.Visible = true
 			WindowTopBarLine.Visible = true
-			ApplyIcon(MinimizeBtn.Ico, "minus")
+			ApplyIcon(CompactBtn.Ico, CompactIcon)
 			TweenService:Create(MainWindow, TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, CurrentSize.X, 0, CurrentSize.Y)}):Play()
 			task.delay(0.35, function()
-				if not Minimized then
+				if not Compact then
 					ResizeHandle.Visible = WindowConfig.Resizable
 				end
 			end)
 		end
 	end
 
-	AddConnection(MinimizeBtn.MouseButton1Up, function()
-		SetMinimized(not Minimized)
+	AddConnection(CompactBtn.MouseButton1Up, function()
+		SetCompact(not Compact)
 	end)
 
 	------------------------------------------------------------------ intro
@@ -1296,7 +1640,7 @@ function Azurion:MakeWindow(WindowConfig)
 		TweenService:Create(LoadSequenceText, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {TextTransparency = 1}):Play()
 		TweenService:Create(LoadSequenceLogo, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {ImageTransparency = 1}):Play()
 
-		-- janela "abre" com um pequeno efeito de escala
+		-- the window "opens" with a small scale effect
 		MainWindow.Size = UDim2.new(0, CurrentSize.X * 0.92, 0, CurrentSize.Y * 0.92)
 		MainWindow.Position = MainWindow.Position + UDim2.new(0, CurrentSize.X * 0.04, 0, CurrentSize.Y * 0.04)
 		MainWindow.Visible = true
@@ -1314,7 +1658,7 @@ function Azurion:MakeWindow(WindowConfig)
 	end
 	Loaded = true
 
-	------------------------------------------------------------------ API da janela
+	------------------------------------------------------------------ window API
 	function Window:Show()
 		SetHidden(false)
 	end
@@ -1331,11 +1675,44 @@ function Azurion:MakeWindow(WindowConfig)
 		return not UIHidden
 	end
 
+	-- Minimize = hide the window (shows the floating button if enabled)
 	function Window:Minimize(State)
 		if State == nil then
-			State = not Minimized
+			State = not UIHidden
 		end
-		SetMinimized(State)
+		if State then
+			DoMinimize()
+		else
+			SetHidden(false)
+		end
+	end
+
+	-- Compact = switch between the full window and the small bar
+	function Window:Compact(State)
+		if State == nil then
+			State = not Compact
+		end
+		SetCompact(State)
+	end
+
+	function Window:IsCompact()
+		return Compact
+	end
+
+	function Window:SetConfirmClose(State)
+		WindowConfig.ConfirmClose = State and true or false
+	end
+
+	function Window:SetNotifications(State)
+		WindowConfig.Notifications = State and true or false
+	end
+
+	function Window:Close()
+		AskClose()
+	end
+
+	function Window:Dialog(Config)
+		return Azurion:Dialog(Config)
 	end
 
 	function Window:SetSize(Size)
@@ -1358,7 +1735,7 @@ function Azurion:MakeWindow(WindowConfig)
 
 	function Window:SetResizable(State)
 		WindowConfig.Resizable = State and true or false
-		ResizeHandle.Visible = WindowConfig.Resizable and not Minimized
+		ResizeHandle.Visible = WindowConfig.Resizable and not Compact
 	end
 
 	function Window:SetPosition(Position)
@@ -1378,15 +1755,28 @@ function Azurion:MakeWindow(WindowConfig)
 		end
 	end
 
+	-- Enable / disable the floating button at any time
 	function Window:SetFloatingButton(State)
 		WindowConfig.FloatingButton = State and true or false
-		if not WindowConfig.FloatingButton then
-			FloatButton.Visible = false
+		FloatButton.Visible = UIHidden and HiddenByButton and WindowConfig.FloatingButton
+	end
+
+	-- Icon: Lucide name, number, or any Roblox URL (rbxassetid://, rbxthumb://, rbxasset://, ...)
+	function Window:SetFloatingButtonIcon(Icon)
+		SetFloatIcon(Icon)
+	end
+
+	function Window:SetFloatingButtonSize(Size)
+		Size = tonumber(Size)
+		if Size then
+			FloatButton.Size = UDim2.new(0, Size, 0, Size)
 		end
 	end
 
-	function Window:SetFloatingButtonIcon(Icon)
-		ApplyIcon(FloatButton.Ico, Icon)
+	function Window:SetFloatingButtonPosition(Position)
+		if typeof(Position) == "UDim2" then
+			FloatButton.Position = Position
+		end
 	end
 
 	function Window:Notify(Config)
@@ -1397,7 +1787,7 @@ function Azurion:MakeWindow(WindowConfig)
 		Azurion:Destroy()
 	end
 
-	------------------------------------------------------------------ abas
+	------------------------------------------------------------------ tabs
 	local function SelectTab(Entry)
 		for _, Other in ipairs(Tabs) do
 			Other.Frame.Title.Font = Enum.Font.GothamSemibold
@@ -1423,7 +1813,7 @@ function Azurion:MakeWindow(WindowConfig)
 
 	function Window:MakeTab(TabConfig)
 		TabConfig = TabConfig or {}
-		TabConfig.Name = TabConfig.Name or "Aba"
+		TabConfig.Name = TabConfig.Name or "Tab"
 		TabConfig.Icon = TabConfig.Icon or ""
 		TabConfig.PremiumOnly = TabConfig.PremiumOnly or TabConfig.Locked or false
 
@@ -1479,11 +1869,11 @@ function Azurion:MakeWindow(WindowConfig)
 
 		FilterTabs()
 
-		--------------------------------------------------------------- elementos
+		--------------------------------------------------------------- elements
 		local function GetElements(ItemParent)
 			local ElementFunction = {}
 
-			-- Funções comuns a todos os elementos
+			-- Functions shared by all elements
 			local function AddCommon(Object, Frame, NameLabel, Config)
 				function Object:SetName(Text)
 					if NameLabel then
@@ -1563,8 +1953,8 @@ function Azurion:MakeWindow(WindowConfig)
 
 			---------------------------------------------------------- Paragraph
 			function ElementFunction:AddParagraph(Text, Content)
-				Text = Text or "Texto"
-				Content = Content or "Conteúdo"
+				Text = Text or "Text"
+				Content = Content or "Content"
 
 				local ParagraphFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
 					Size = UDim2.new(1, 0, 0, 30),
@@ -1607,7 +1997,7 @@ function Azurion:MakeWindow(WindowConfig)
 			---------------------------------------------------------- Button
 			function ElementFunction:AddButton(ButtonConfig)
 				ButtonConfig = ButtonConfig or {}
-				ButtonConfig.Name = ButtonConfig.Name or "Botão"
+				ButtonConfig.Name = ButtonConfig.Name or "Button"
 				ButtonConfig.Callback = ButtonConfig.Callback or function() end
 				if ButtonConfig.Icon == nil then
 					ButtonConfig.Icon = "mouse-pointer-click"
@@ -2021,7 +2411,7 @@ function Azurion:MakeWindow(WindowConfig)
 			---------------------------------------------------------- Bind
 			function ElementFunction:AddBind(BindConfig)
 				BindConfig = BindConfig or {}
-				BindConfig.Name = BindConfig.Name or "Atalho"
+				BindConfig.Name = BindConfig.Name or "Keybind"
 				BindConfig.Default = BindConfig.Default or Enum.KeyCode.Unknown
 				BindConfig.Hold = BindConfig.Hold or false
 				BindConfig.Callback = BindConfig.Callback or function() end
@@ -2131,9 +2521,9 @@ function Azurion:MakeWindow(WindowConfig)
 			---------------------------------------------------------- Textbox
 			function ElementFunction:AddTextbox(TextboxConfig)
 				TextboxConfig = TextboxConfig or {}
-				TextboxConfig.Name = TextboxConfig.Name or "Caixa de texto"
+				TextboxConfig.Name = TextboxConfig.Name or "Textbox"
 				TextboxConfig.Default = TextboxConfig.Default or ""
-				TextboxConfig.Placeholder = TextboxConfig.Placeholder or "Digite..."
+				TextboxConfig.Placeholder = TextboxConfig.Placeholder or "Type here..."
 				TextboxConfig.TextDisappear = TextboxConfig.TextDisappear or false
 				TextboxConfig.Callback = TextboxConfig.Callback or function() end
 				TextboxConfig.Flag = TextboxConfig.Flag or nil
@@ -2225,7 +2615,7 @@ function Azurion:MakeWindow(WindowConfig)
 			---------------------------------------------------------- Colorpicker
 			function ElementFunction:AddColorpicker(ColorpickerConfig)
 				ColorpickerConfig = ColorpickerConfig or {}
-				ColorpickerConfig.Name = ColorpickerConfig.Name or "Seletor de cor"
+				ColorpickerConfig.Name = ColorpickerConfig.Name or "Color picker"
 				ColorpickerConfig.Default = ColorpickerConfig.Default or Color3.fromRGB(255, 255, 255)
 				ColorpickerConfig.Callback = ColorpickerConfig.Callback or function() end
 				ColorpickerConfig.Flag = ColorpickerConfig.Flag or nil
@@ -2402,12 +2792,12 @@ function Azurion:MakeWindow(WindowConfig)
 			return ElementFunction
 		end
 
-		--------------------------------------------------------------- seção
+		--------------------------------------------------------------- section
 		local ElementFunction = {}
 
 		function ElementFunction:AddSection(SectionConfig)
 			SectionConfig = SectionConfig or {}
-			SectionConfig.Name = SectionConfig.Name or "Seção"
+			SectionConfig.Name = SectionConfig.Name or "Section"
 
 			local SectionTitle = AddThemeObject(SetProps(MakeElement("Label", SectionConfig.Name, 14), {
 				Size = UDim2.new(1, -12, 0, 16),
@@ -2456,7 +2846,7 @@ function Azurion:MakeWindow(WindowConfig)
 			ElementFunction[i] = v
 		end
 
-		-- Funções da própria aba
+		-- Tab functions
 		function ElementFunction:SetName(Text)
 			Entry.Name = tostring(Text)
 			TabFrame.Title.Text = Entry.Name
@@ -2507,7 +2897,7 @@ function Azurion:MakeWindow(WindowConfig)
 					Position = UDim2.new(0, 15, 0, 15),
 					ImageTransparency = 0.4
 				}), "Text"),
-				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedTitle or "Acesso bloqueado", 14), {
+				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedTitle or "Access locked", 14), {
 					Size = UDim2.new(1, -38, 0, 14),
 					Position = UDim2.new(0, 38, 0, 18),
 					TextTransparency = 0.4
@@ -2516,12 +2906,12 @@ function Azurion:MakeWindow(WindowConfig)
 					Size = UDim2.new(0, 56, 0, 56),
 					Position = UDim2.new(0, 84, 0, 110)
 				}), "Text"),
-				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedHeader or "Recursos bloqueados", 14), {
+				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedHeader or "Locked features", 14), {
 					Size = UDim2.new(1, -150, 0, 14),
 					Position = UDim2.new(0, 150, 0, 112),
 					Font = Enum.Font.GothamBold
 				}), "Text"),
-				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedText or "Esta parte do script está bloqueada para o seu usuário.", 12), {
+				AddThemeObject(SetProps(MakeElement("Label", TabConfig.LockedText or "This part of the script is locked for your user.", 12), {
 					Size = UDim2.new(1, -200, 0, 14),
 					Position = UDim2.new(0, 150, 0, 138),
 					TextWrapped = true,
