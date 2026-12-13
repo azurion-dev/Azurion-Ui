@@ -8,7 +8,7 @@
 	  * Floating button is configurable: FloatingButton = {Enabled = true, Icon = "home" | "rbxassetid://..." | "rbxthumb://...", Size = 46, Position = UDim2}
 	  * Built-in pop-ups: Azurion:MakeNotification / Window:Notify (toasts) and Azurion:Dialog / Window:Dialog (confirm boxes)
 	  * Draggable window on mobile (touch) + resizable (Resizable / SetSize)
-	  * GUI-drawn cursor with Roblox's own assets while the mouse is over the UI
+	  * Real mouse cursor with Roblox's own assets while the mouse is over the UI
 	    (ArrowFar = empty area, Arrow = clickable, DragDetector Hover/Activated = draggable)
 	  * Settings menu on the top bar (toggle key, theme, user info...), saved in "ALConfigs"
 	  * Tab:AddConfigManager(...) - "Save all functions" (automatic) or manual named configs
@@ -191,12 +191,14 @@ local function AddConnection(Signal, Function)
 end
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Cursor: drawn as a GUI image that follows the mouse (the game / CoreScripts can't override it)
+-- Cursor: the REAL mouse cursor (UserInputService.MouseIcon) with Roblox's own assets
 --   KeyboardMouse/ArrowFarCursor.png  -> over the UI, on nothing
 --   KeyboardMouse/ArrowCursor.png     -> over something clickable
 --   DragDetector/HoverCursor.png      -> over something draggable
 --   DragDetector/ActivatedCursor.png  -> dragging
--- Text boxes keep Roblox's own cursor. Outside the UI the game's cursor is left as it was.
+-- Roblox forces ArrowCursor over any GuiButton and over GuiObjects with Active = true, ignoring
+-- MouseIcon. That is why only clickable things are buttons here, and the window, drag areas and
+-- scrolling frames are not Active when a mouse is present.
 --------------------------------------------------------------------------------
 local CURSOR_IMAGES = {
 	far = "rbxasset://textures/Cursors/KeyboardMouse/ArrowFarCursor.png",
@@ -207,41 +209,17 @@ local CURSOR_IMAGES = {
 
 local GuiService = game:GetService("GuiService")
 local HasMouse = UserInputService.MouseEnabled
--- Pixel size at 100%. The arrows start at the center of their 64px texture (they only use one
--- quadrant); the DragDetector hands fill the whole texture, so they are drawn at half size.
-local CURSOR_SIZES = {far = 64, arrow = 64, hover = 32, drag = 32}
-local CursorScale = 1
 local CursorRequests = {}
 local CursorEnabled = true
-local CursorActive = false
+local CursorIcon = nil -- the image we are applying, nil while the game's cursor is in place
+local PreviousMouseIcon = ""
 local PreviousMouseIconEnabled = true
 
-local Draggables, Buttons, TextBoxes, MenuPanels = {}, {}, {}, {}
+local Draggables, Buttons, TextBoxes = {}, {}, {}
 local NotificationHolder -- created further down
 
-DestroyOld("AzurionCursor")
-local CursorGui = Instance.new("ScreenGui")
-CursorGui.Name = "AzurionCursor"
-CursorGui.ResetOnSpawn = false
-CursorGui.IgnoreGuiInset = true
-CursorGui.DisplayOrder = 2147483647
-CursorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-local CursorImage = Instance.new("ImageLabel")
-CursorImage.Name = "Cursor"
-CursorImage.BackgroundTransparency = 1
-CursorImage.AnchorPoint = Vector2.new(0.5, 0.5)
-CursorImage.ZIndex = 1000
-CursorImage.Visible = false
-CursorImage.Parent = CursorGui
-ProtectGui(CursorGui)
-
--- Size of the arrow texture in pixels (64 = 100%); the other cursors scale with it
+-- Compatibility: the real cursor has a fixed native size, so this does nothing
 function Azurion:SetCursorSize(Size)
-	Size = tonumber(Size)
-	if Size then
-		CursorScale = math.clamp(Size / 64, 0.25, 3)
-	end
 end
 
 local function TrackObject(Object)
@@ -256,7 +234,6 @@ Gui.DescendantRemoving:Connect(function(Object)
 	TextBoxes[Object] = nil
 	Buttons[Object] = nil
 	Draggables[Object] = nil
-	MenuPanels[Object] = nil
 end)
 
 -- Visible, inside the object and inside every ancestor that clips it
@@ -279,17 +256,12 @@ local function Contains(Object, Point)
 	return Current == Gui
 end
 
--- The top-most part of the UI under the mouse (dialog > menu > notification > window)
+-- The top-most part of the UI under the mouse (dialog > notification > window)
 local function FindLayer(Point)
 	local Children = Gui:GetChildren()
 	for _, Child in ipairs(Children) do
 		if Child.Name == "AzurionDialog" then
 			return Child
-		end
-	end
-	for Panel in pairs(MenuPanels) do
-		if Contains(Panel, Point) then
-			return Panel
 		end
 	end
 	if NotificationHolder then
@@ -310,8 +282,7 @@ end
 
 local function FindIn(Set, Layer, Point)
 	for Object in pairs(Set) do
-		-- "Blocker" = menu background (the name is checked here: it may be set after the object is parented)
-		if Object.Name ~= "Blocker" and (Object == Layer or Object:IsDescendantOf(Layer)) and Contains(Object, Point) then
+		if (Object == Layer or Object:IsDescendantOf(Layer)) and Contains(Object, Point) then
 			return true
 		end
 	end
@@ -336,10 +307,26 @@ local function CursorKind(Point)
 end
 
 local function ReleaseCursor()
-	if CursorActive then
-		CursorActive = false
-		CursorImage.Visible = false
+	if CursorIcon then
+		CursorIcon = nil
+		UserInputService.MouseIcon = PreviousMouseIcon
 		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
+	end
+end
+
+-- The game may change the cursor at any time: remember what it wants and keep ours over the UI
+local function ForceCursor()
+	local Icon = CursorIcon
+	if not Icon then
+		return
+	end
+	if UserInputService.MouseIcon ~= Icon then
+		PreviousMouseIcon = UserInputService.MouseIcon
+		UserInputService.MouseIcon = Icon
+	end
+	if not UserInputService.MouseIconEnabled then
+		PreviousMouseIconEnabled = false
+		UserInputService.MouseIconEnabled = true
 	end
 end
 
@@ -348,24 +335,20 @@ local function UpdateCursor()
 		ReleaseCursor()
 		return
 	end
-	local Mouse = UserInputService:GetMouseLocation()
-	local Kind = CursorKind(Mouse - GuiService:GetGuiInset())
+	local Kind = CursorKind(UserInputService:GetMouseLocation() - GuiService:GetGuiInset())
 	if not Kind then
 		ReleaseCursor()
 		return
 	end
-	if not CursorActive then
-		CursorActive = true
+	if not CursorIcon then
+		PreviousMouseIcon = UserInputService.MouseIcon
 		PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
+	else
+		ForceCursor()
 	end
-	CursorImage.Image = CURSOR_IMAGES[Kind]
-	local Size = math.floor(CURSOR_SIZES[Kind] * CursorScale + 0.5)
-	CursorImage.Size = UDim2.fromOffset(Size, Size)
-	CursorImage.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
-	CursorImage.Visible = true
-	if UserInputService.MouseIconEnabled then
-		UserInputService.MouseIconEnabled = false
-	end
+	CursorIcon = CURSOR_IMAGES[Kind]
+	UserInputService.MouseIcon = CursorIcon
+	UserInputService.MouseIconEnabled = true
 end
 
 -- Unique name: a previous execution that is still being destroyed must not unbind the new loop
@@ -373,19 +356,13 @@ local CURSOR_STEP = "AzurionCursorStep_" .. HttpService:GenerateGUID(false)
 
 if HasMouse then
 	RunService:BindToRenderStep(CURSOR_STEP, Enum.RenderPriority.Last.Value + 1, UpdateCursor)
-	-- some games turn the system cursor back on; hide it again right away
-	AddConnection(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), function()
-		if CursorActive and UserInputService.MouseIconEnabled then
-			PreviousMouseIconEnabled = true
-			UserInputService.MouseIconEnabled = false
-		end
-	end)
+	AddConnection(UserInputService:GetPropertyChangedSignal("MouseIcon"), ForceCursor)
+	AddConnection(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), ForceCursor)
 end
 
 Gui.Destroying:Connect(function()
 	CursorRequests = {}
 	ReleaseCursor()
-	CursorGui:Destroy()
 	pcall(function() RunService:UnbindFromRenderStep(CURSOR_STEP) end)
 	for _, Connection in next, Azurion.Connections do
 		pcall(function() Connection:Disconnect() end)
@@ -756,6 +733,7 @@ CreateElement("ScrollFrame", function(Color, Width)
 		TopImage = "rbxassetid://7445543667",
 		ScrollBarImageColor3 = Color,
 		BorderSizePixel = 0,
+		Active = not HasMouse,
 		ScrollBarThickness = Width,
 		CanvasSize = UDim2.new(0, 0, 0, 0)
 	})
@@ -1225,9 +1203,6 @@ function Azurion:MakeWindow(WindowConfig)
 			WindowConfig[Key] = Saved[Key]
 		end
 	end
-	if type(Saved.CursorSize) == "number" then
-		CursorScale = math.clamp(Saved.CursorSize / 100, 0.5, 1.5)
-	end
 	if Saved.CustomCursor ~= nil then
 		CursorEnabled = Saved.CustomCursor
 	end
@@ -1420,7 +1395,7 @@ function Azurion:MakeWindow(WindowConfig)
 
 	-- The drag area does not cover the buttons; LayoutTopButtons sets its width
 	local DragPoint = SetProps(MakeElement("TFrame"), {
-		Active = true,
+		Active = not HasMouse,
 		Name = "DragPoint"
 	})
 
@@ -1535,7 +1510,7 @@ function Azurion:MakeWindow(WindowConfig)
 		Position = UDim2.new(0.5, -CurrentSize.X / 2, 0.5, -CurrentSize.Y / 2),
 		Size = UDim2.new(0, CurrentSize.X, 0, CurrentSize.Y),
 		ClipsDescendants = true,
-		Active = true,
+		Active = not HasMouse,
 		Name = "MainWindow"
 	}), {
 		SetChildren(SetProps(MakeElement("TFrame"), {
@@ -1563,10 +1538,12 @@ function Azurion:MakeWindow(WindowConfig)
 
 	------------------------------------------------------------------ resize handle
 	local HandleSize = UserInputService.TouchEnabled and 30 or 22
-	local ResizeHandle = SetChildren(SetProps(MakeElement("Button"), {
+	-- a Frame, not a button, so the drag cursor can show on it
+	local ResizeHandle = SetChildren(SetProps(MakeElement("TFrame"), {
 		Size = UDim2.new(0, HandleSize, 0, HandleSize),
 		Position = UDim2.new(1, -HandleSize, 1, -HandleSize),
 		ZIndex = 50,
+		Active = not HasMouse,
 		Visible = WindowConfig.Resizable,
 		Name = "ResizeHandle",
 		Parent = MainWindow
@@ -1628,7 +1605,7 @@ function Azurion:MakeWindow(WindowConfig)
 		Size = UDim2.new(0, FloatConfig.Size, 0, FloatConfig.Size),
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = FloatConfig.Position,
-		Active = true,
+		Active = not HasMouse,
 		Visible = false,
 		Parent = Gui,
 		Name = "FloatingButton"
@@ -3149,10 +3126,24 @@ end
 
 	------------------------------------------------------------------ settings menu (top bar)
 	local SettingsPanel, ToggleBind
+	local CoveredContainer -- tab content hidden while the settings page is open
 	local function CloseSettings()
 		if SettingsPanel then
 			SettingsPanel.Visible = false
 		end
+		if CoveredContainer then
+			CoveredContainer.Visible = true
+			CoveredContainer = nil
+		end
+	end
+	local function OpenSettings()
+		for _, Entry in ipairs(Tabs) do
+			if Entry.Container.Visible then
+				CoveredContainer = Entry.Container
+				CoveredContainer.Visible = false
+			end
+		end
+		SettingsPanel.Visible = true
 	end
 
 	local UserInfo = WindowStuff.UserInfo
@@ -3174,24 +3165,13 @@ end
 			end
 		end
 
-		-- a TextButton so that clicks don't reach what is behind the menu
-		SettingsPanel = AddThemeObject(SetProps(MakeElement("Button"), {
-			AnchorPoint = Vector2.new(1, 0),
-			Position = UDim2.new(1, -10, 0, 50),
-			Size = UDim2.new(0, 260, 1, -58),
-			BackgroundTransparency = 0,
-			ClipsDescendants = true,
+		SettingsPanel = AddThemeObject(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 10), {
+			Position = UDim2.new(0, 150, 0, 50),
+			Size = UDim2.new(1, -150, 1, -50),
 			Visible = false,
-			ZIndex = 100,
-			Name = "Blocker",
+			Name = "Settings",
 			Parent = MainWindow
 		}), "Main")
-		Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = SettingsPanel})
-		AddThemeObject(Create("UIStroke", {
-			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-			Parent = SettingsPanel
-		}), "Stroke")
-		MenuPanels[SettingsPanel] = true
 
 		local Scroll = AddThemeObject(SetChildren(SetProps(MakeElement("ScrollFrame", Color3.fromRGB(255, 255, 255), 3), {
 			Size = UDim2.new(1, 0, 1, 0),
@@ -3269,35 +3249,16 @@ end
 		Option("Custom cursor", "CustomCursor", CursorEnabled, function(Value)
 			CursorEnabled = Value
 		end)
-		Menu:AddSlider({
-			Name = "Cursor size",
-			Min = 50, Max = 150, Increment = 5, ValueName = "%",
-			Default = math.floor(CursorScale * 100 + 0.5),
-			Callback = function(Value)
-				if Ready then
-					CursorScale = Value / 100
-					Store("CursorSize", Value)
-				end
-			end
-		})
 		Ready = true
 		WindowConfig.Capturing = function()
 			return ToggleBind.Binding or os.clock() - ReboundAt < 0.1
 		end
 
 		AddConnection(SettingsBtn.MouseButton1Up, function()
-			SettingsPanel.Visible = not SettingsPanel.Visible
-		end)
-
-		-- click anywhere outside the menu closes it
-		AddConnection(UserInputService.InputBegan, function(Input)
-			local Type = Input.UserInputType
-			if not SettingsPanel.Visible or (Type ~= Enum.UserInputType.MouseButton1 and Type ~= Enum.UserInputType.Touch) then
-				return
-			end
-			local Point = Vector2.new(Input.Position.X, Input.Position.Y)
-			if not Contains(SettingsPanel, Point) and not Contains(SettingsBtn, Point) and not ToggleBind.Binding then
+			if SettingsPanel.Visible then
 				CloseSettings()
+			else
+				OpenSettings()
 			end
 		end)
 	end
@@ -3309,6 +3270,9 @@ end
 
 	------------------------------------------------------------------ tabs
 	local function SelectTab(Entry)
+		if WindowConfig.CloseSettings then
+			WindowConfig.CloseSettings()
+		end
 		for _, Other in ipairs(Tabs) do
 			Other.Frame.Title.Font = Enum.Font.GothamSemibold
 			TweenService:Create(Other.Frame.Ico, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {ImageTransparency = 0.4}):Play()
