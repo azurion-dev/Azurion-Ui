@@ -215,24 +215,12 @@ function Azurion:SetCursorSize(Size)
 	CursorImage.Size = UDim2.new(0, CURSOR_SIZE, 0, CURSOR_SIZE)
 end
 
--- Verifica se os assets do Roblox carregam; senão usa o reserva Lucide
-task.spawn(function()
-	local Test = Instance.new("ImageLabel")
-	Test.Size = UDim2.new(0, 1, 0, 1)
-	Test.BackgroundTransparency = 1
-	Test.ImageTransparency = 1
-	Test.Image = HOVER_CURSOR
-	Test.Parent = CursorGui
-	local Waited = 0
-	while not Test.IsLoaded and Waited < 2 do
-		task.wait(0.1)
-		Waited = Waited + 0.1
-	end
-	if not Test.IsLoaded then
-		UseFallbackCursor = true
-	end
-	Test:Destroy()
-end)
+-- Usa SEMPRE os assets nativos do Roblox (rbxasset://textures/Cursors/DragDetector/...).
+-- O teste antigo com IsLoaded falhava (label 1x1 transparente) e caía no ícone Lucide.
+-- Se quiser forçar o reserva Lucide: getgenv().AzurionFallbackCursor = true
+if getgenv and getgenv().AzurionFallbackCursor then
+	UseFallbackCursor = true
+end
 
 local function SetCursorVisual(Dragging)
 	if UseFallbackCursor then
