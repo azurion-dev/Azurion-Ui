@@ -8,7 +8,10 @@
 	  * Floating button is configurable: FloatingButton = {Enabled = true, Icon = "home" | "rbxassetid://..." | "rbxthumb://...", Size = 46, Position = UDim2}
 	  * Built-in pop-ups: Azurion:MakeNotification / Window:Notify (toasts) and Azurion:Dialog / Window:Dialog (confirm boxes)
 	  * Draggable window on mobile (touch) + resizable (Resizable / SetSize)
-	  * Real mouse cursor with Roblox's own assets (DragDetector Hover/Activated) while hovering/dragging
+	  * GUI-drawn cursor with Roblox's own assets while the mouse is over the UI
+	    (ArrowFar = empty area, Arrow = clickable, DragDetector Hover/Activated = draggable)
+	  * Settings menu on the top bar (toggle key, theme, user info...), saved in "ALConfigs"
+	  * Tab:AddConfigManager(...) - "Save all functions" (automatic) or manual named configs
 	  * Icons accept Lucide names, numeric ids and any Roblox URL (rbxassetid://, rbxthumb://, rbxasset://, ...)
 	  * Tab search bar
 	  * New functions: SetName / SetCallback / SetIcon / SetVisible / Destroy on elements,
@@ -27,7 +30,10 @@ local Azurion = {
 	ThemeObjects = {},
 	Connections = {},
 	Flags = {},
-	Version = "1.0.5",
+	Registry = {}, -- every element that holds a value (used by the config manager)
+	RegistryOrder = {},
+	Managers = {},
+	Version = "1.1.0",
 	Themes = {
 		Default = {
 			Main = Color3.fromRGB(25, 25, 25),
@@ -185,124 +191,195 @@ local function AddConnection(Signal, Function)
 end
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Drag cursor: uses the REAL mouse cursor (UserInputService.MouseIcon) with Roblox's own assets
---   DragDetector/HoverCursor.png     -> draggable (not dragging yet)
---   DragDetector/ActivatedCursor.png -> dragging
+-- Cursor: drawn as a GUI image that follows the mouse (the game / CoreScripts can't override it)
+--   KeyboardMouse/ArrowFarCursor.png  -> over the UI, on nothing
+--   KeyboardMouse/ArrowCursor.png     -> over something clickable
+--   DragDetector/HoverCursor.png      -> over something draggable
+--   DragDetector/ActivatedCursor.png  -> dragging
+-- Text boxes keep Roblox's own cursor. Outside the UI the game's cursor is left as it was.
 --------------------------------------------------------------------------------
-local HOVER_CURSOR = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png"
-local ACTIVATED_CURSOR = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png"
-
-local HasMouse = UserInputService.MouseEnabled
-local CursorRequests = {}
-local CursorActive = false
-local PreviousMouseIcon = ""
-local PreviousMouseIconEnabled = true
-local CurrentCursorIcon = nil
-
--- Compatibility: the cursor is now Roblox's own (native image size), so this does nothing
-function Azurion:SetCursorSize(Size)
-end
+local CURSOR_IMAGES = {
+	far = "rbxasset://textures/Cursors/KeyboardMouse/ArrowFarCursor.png",
+	arrow = "rbxasset://textures/Cursors/KeyboardMouse/ArrowCursor.png",
+	hover = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png",
+	drag = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png"
+}
 
 local GuiService = game:GetService("GuiService")
-local HoverTargets = {}
-local HoverEvents = {}
-local DebugCursor = (getgenv and getgenv().AzurionDebug) and true or false
+local HasMouse = UserInputService.MouseEnabled
+local CursorRequests = {}
+local CursorEnabled = true
+local CursorActive = false
+local PreviousMouseIconEnabled = true
 
-local CURSOR_STEP = "AzurionCursorStep"
+local Draggables, Buttons, TextBoxes, MenuPanels = {}, {}, {}, {}
+local NotificationHolder -- created further down
 
-local function RefreshCursor()
-	local Wanted = CursorRequests.Drag or CursorRequests.Hover
-	if Wanted and HasMouse and Azurion:IsRunning() then
-		if not CursorActive then
-			CursorActive = true
-			PreviousMouseIcon = UserInputService.MouseIcon
-			PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
-			if DebugCursor then print("[Azurion] cursor ON") end
-		end
-		CurrentCursorIcon = CursorRequests.Drag and ACTIVATED_CURSOR or HOVER_CURSOR
-		UserInputService.MouseIconEnabled = true
-		UserInputService.MouseIcon = CurrentCursorIcon
-	elseif CursorActive then
-		CursorActive = false
-		CurrentCursorIcon = nil
-		UserInputService.MouseIcon = PreviousMouseIcon
-		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
-		if DebugCursor then print("[Azurion] cursor OFF") end
+DestroyOld("AzurionCursor")
+local CursorGui = Instance.new("ScreenGui")
+CursorGui.Name = "AzurionCursor"
+CursorGui.ResetOnSpawn = false
+CursorGui.IgnoreGuiInset = true
+CursorGui.DisplayOrder = 2147483647
+CursorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local CursorImage = Instance.new("ImageLabel")
+CursorImage.Name = "Cursor"
+CursorImage.BackgroundTransparency = 1
+CursorImage.Size = UDim2.new(0, 64, 0, 64) -- native size of Roblox's cursor textures (hotspot = center)
+CursorImage.AnchorPoint = Vector2.new(0.5, 0.5)
+CursorImage.ZIndex = 1000
+CursorImage.Visible = false
+CursorImage.Parent = CursorGui
+ProtectGui(CursorGui)
+
+function Azurion:SetCursorSize(Size)
+	Size = tonumber(Size)
+	if Size then
+		CursorImage.Size = UDim2.new(0, Size, 0, Size)
 	end
 end
 
--- The game may keep resetting MouseIcon every frame. We re-apply ours at the very end of
--- each render step and instantly whenever the property changes, so it always wins while hovering our UI.
-local function ForceCursor()
-	if CursorActive and CurrentCursorIcon then
-		if UserInputService.MouseIcon ~= CurrentCursorIcon then
-			UserInputService.MouseIcon = CurrentCursorIcon
-		end
-		if not UserInputService.MouseIconEnabled then
-			UserInputService.MouseIconEnabled = true
-		end
+local function TrackObject(Object)
+	if Object:IsA("TextBox") then
+		TextBoxes[Object] = true
+	elseif Object:IsA("GuiButton") then
+		Buttons[Object] = true
 	end
 end
+Gui.DescendantAdded:Connect(TrackObject)
+Gui.DescendantRemoving:Connect(function(Object)
+	TextBoxes[Object] = nil
+	Buttons[Object] = nil
+	Draggables[Object] = nil
+	MenuPanels[Object] = nil
+end)
 
-pcall(function() RunService:UnbindFromRenderStep(CURSOR_STEP) end)
-pcall(function() RunService:BindToRenderStep(CURSOR_STEP, Enum.RenderPriority.Last.Value, ForceCursor) end)
-AddConnection(UserInputService:GetPropertyChangedSignal("MouseIcon"), ForceCursor)
-AddConnection(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), ForceCursor)
-
-local function IsShown(Object)
+-- Visible, inside the object and inside every ancestor that clips it
+local function Contains(Object, Point)
 	local Current = Object
 	while Current and Current ~= Gui do
-		if Current:IsA("GuiObject") and not Current.Visible then
-			return false
+		if Current:IsA("GuiObject") then
+			if not Current.Visible then
+				return false
+			end
+			if Current == Object or Current.ClipsDescendants then
+				local Pos, Size = Current.AbsolutePosition, Current.AbsoluteSize
+				if Point.X < Pos.X or Point.X > Pos.X + Size.X or Point.Y < Pos.Y or Point.Y > Pos.Y + Size.Y then
+					return false
+				end
+			end
 		end
 		Current = Current.Parent
 	end
 	return Current == Gui
 end
 
--- Registers a "draggable" area: hover is detected by events AND by position check
-local function BindHoverCursor(Object)
-	table.insert(HoverTargets, Object)
-	AddConnection(Object.MouseEnter, function()
-		HoverEvents[Object] = true
-	end)
-	AddConnection(Object.MouseLeave, function()
-		HoverEvents[Object] = nil
-	end)
-end
-
--- A single loop: tracks the mouse and detects hover (the cursor is Roblox's real MouseIcon)
-if HasMouse then
-	AddConnection(RunService.RenderStepped, function()
-		local Mouse = UserInputService:GetMouseLocation()
-		local Inset = GuiService:GetGuiInset()
-		local Local = Mouse - Inset
-
-		local Hovering = false
-		for _, Object in ipairs(HoverTargets) do
-			if Object.Parent and IsShown(Object) then
-				local Pos, Size = Object.AbsolutePosition, Object.AbsoluteSize
-				local InsideLocal = Local.X >= Pos.X and Local.X <= Pos.X + Size.X and Local.Y >= Pos.Y and Local.Y <= Pos.Y + Size.Y
-				if InsideLocal or HoverEvents[Object] then
-					Hovering = true
-					break
-				end
+-- The top-most part of the UI under the mouse (dialog > menu > notification > window)
+local function FindLayer(Point)
+	local Children = Gui:GetChildren()
+	for _, Child in ipairs(Children) do
+		if Child.Name == "AzurionDialog" then
+			return Child
+		end
+	end
+	for Panel in pairs(MenuPanels) do
+		if Contains(Panel, Point) then
+			return Panel
+		end
+	end
+	if NotificationHolder then
+		for _, Holder in ipairs(NotificationHolder:GetChildren()) do
+			local Toast = Holder:IsA("Frame") and Holder:FindFirstChildOfClass("Frame")
+			if Toast and Contains(Toast, Point) then
+				return Toast
 			end
 		end
-
-		local NewHover = Hovering and true or nil
-		if CursorRequests.Hover ~= NewHover then
-			CursorRequests.Hover = NewHover
-			RefreshCursor()
+	end
+	for _, Child in ipairs(Children) do
+		if Child ~= NotificationHolder and Child:IsA("Frame") and Contains(Child, Point) then
+			return Child
 		end
+	end
+	return nil
+end
 
-		ForceCursor()
+local function FindIn(Set, Layer, Point)
+	for Object in pairs(Set) do
+		-- "Blocker" = menu background (the name is checked here: it may be set after the object is parented)
+		if Object.Name ~= "Blocker" and (Object == Layer or Object:IsDescendantOf(Layer)) and Contains(Object, Point) then
+			return true
+		end
+	end
+	return false
+end
+
+local function CursorKind(Point)
+	if CursorRequests.Drag then
+		return "drag"
+	end
+	local Layer = FindLayer(Point)
+	if not Layer then
+		return nil
+	elseif FindIn(TextBoxes, Layer, Point) then
+		return nil
+	elseif FindIn(Draggables, Layer, Point) then
+		return "hover"
+	elseif FindIn(Buttons, Layer, Point) then
+		return "arrow"
+	end
+	return "far"
+end
+
+local function ReleaseCursor()
+	if CursorActive then
+		CursorActive = false
+		CursorImage.Visible = false
+		UserInputService.MouseIconEnabled = PreviousMouseIconEnabled
+	end
+end
+
+local function UpdateCursor()
+	if not (HasMouse and CursorEnabled and Azurion:IsRunning()) then
+		ReleaseCursor()
+		return
+	end
+	local Mouse = UserInputService:GetMouseLocation()
+	local Kind = CursorKind(Mouse - GuiService:GetGuiInset())
+	if not Kind then
+		ReleaseCursor()
+		return
+	end
+	if not CursorActive then
+		CursorActive = true
+		PreviousMouseIconEnabled = UserInputService.MouseIconEnabled
+	end
+	CursorImage.Image = CURSOR_IMAGES[Kind]
+	CursorImage.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
+	CursorImage.Visible = true
+	if UserInputService.MouseIconEnabled then
+		UserInputService.MouseIconEnabled = false
+	end
+end
+
+-- Unique name: a previous execution that is still being destroyed must not unbind the new loop
+local CURSOR_STEP = "AzurionCursorStep_" .. HttpService:GenerateGUID(false)
+
+if HasMouse then
+	RunService:BindToRenderStep(CURSOR_STEP, Enum.RenderPriority.Last.Value + 1, UpdateCursor)
+	-- some games turn the system cursor back on; hide it again right away
+	AddConnection(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), function()
+		if CursorActive and UserInputService.MouseIconEnabled then
+			PreviousMouseIconEnabled = true
+			UserInputService.MouseIconEnabled = false
+		end
 	end)
 end
 
 Gui.Destroying:Connect(function()
 	CursorRequests = {}
-	RefreshCursor()
+	ReleaseCursor()
+	CursorGui:Destroy()
 	pcall(function() RunService:UnbindFromRenderStep(CURSOR_STEP) end)
 	for _, Connection in next, Azurion.Connections do
 		pcall(function() Connection:Disconnect() end)
@@ -317,12 +394,15 @@ local function MakePointerDrag(Handle, Callbacks)
 	local Active = false
 	local StartInput, StartPos
 
+	Draggables[Handle] = true
+
 	local function Finish()
 		if not Active then
 			return
 		end
 		Active = false
 		StartInput = nil
+		CursorRequests.Drag = nil
 		if Callbacks.End then
 			Callbacks.End()
 		end
@@ -336,6 +416,9 @@ local function MakePointerDrag(Handle, Callbacks)
 			Active = true
 			StartInput = Input
 			StartPos = Vector2.new(Input.Position.X, Input.Position.Y)
+			if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+				CursorRequests.Drag = true
+			end
 			if Callbacks.Begin then
 				Callbacks.Begin(StartPos)
 			end
@@ -464,6 +547,47 @@ end
 
 local CanUseFiles = (writefile and readfile and isfile and isfolder and makefolder) and true or false
 
+-- Creates the folder (and its parents)
+local function EnsureFolder(Path)
+	local Built
+	for Part in string.gmatch(Path, "[^/\\]+") do
+		Built = Built and (Built .. "/" .. Part) or Part
+		if not isfolder(Built) then
+			makefolder(Built)
+		end
+	end
+end
+
+local function ReadJson(Path)
+	if not CanUseFiles then
+		return nil
+	end
+	local Success, Result = pcall(function()
+		if isfile(Path) then
+			return HttpService:JSONDecode(readfile(Path))
+		end
+		return nil
+	end)
+	if Success and type(Result) == "table" then
+		return Result
+	end
+	return nil
+end
+
+local function WriteJson(Folder, Path, Data)
+	if not CanUseFiles then
+		return false
+	end
+	local Success, Result = pcall(function()
+		EnsureFolder(Folder)
+		writefile(Path, HttpService:JSONEncode(Data))
+	end)
+	if not Success then
+		warn("[Azurion UI] Could not write " .. Path .. ": " .. tostring(Result))
+	end
+	return Success
+end
+
 local function LoadCfg(Config)
 	local Data = HttpService:JSONDecode(Config)
 	for a, b in pairs(Data) do
@@ -498,6 +622,48 @@ local function SaveCfg(Name)
 	pcall(function()
 		writefile(Azurion.Folder .. "/" .. Name .. ".txt", tostring(HttpService:JSONEncode(Data)))
 	end)
+end
+
+local function SetValue(Object, Value)
+	if Object.Type == "Colorpicker" then
+		Object:Set(UnpackColor(Value))
+	else
+		Object:Set(Value)
+	end
+end
+
+-- Every value of every registered element
+local function Snapshot()
+	local Data = {}
+	for _, Key in ipairs(Azurion.RegistryOrder) do
+		local Object = Azurion.Registry[Key]
+		if Object then
+			if Object.Type == "Colorpicker" then
+				Data[Key] = PackColor(Object.Value)
+			else
+				Data[Key] = Object.Value
+			end
+		end
+	end
+	return Data
+end
+
+local function Apply(Data)
+	for _, Key in ipairs(Azurion.RegistryOrder) do
+		local Object = Azurion.Registry[Key]
+		local Value = Data[Key]
+		if Object and Value ~= nil then
+			task.spawn(SetValue, Object, Value)
+		end
+	end
+end
+
+-- Called after the user changes any element
+local function Changed()
+	SaveCfg(game.GameId)
+	for _, Manager in ipairs(Azurion.Managers) do
+		Manager.OnChanged()
+	end
 end
 
 local WhitelistedMouse = {Enum.UserInputType.MouseButton1, Enum.UserInputType.MouseButton2, Enum.UserInputType.MouseButton3}
@@ -622,7 +788,7 @@ end)
 --------------------------------------------------------------------------------
 -- Notifications (toast pop-ups)
 --------------------------------------------------------------------------------
-local NotificationHolder = SetProps(SetChildren(MakeElement("TFrame"), {
+NotificationHolder = SetProps(SetChildren(MakeElement("TFrame"), {
 	SetProps(MakeElement("List"), {
 		HorizontalAlignment = Enum.HorizontalAlignment.Center,
 		SortOrder = Enum.SortOrder.LayoutOrder,
@@ -906,6 +1072,7 @@ end
 -- Global API (themes / configs)
 --------------------------------------------------------------------------------
 function Azurion:Init()
+	Azurion.Initialized = true
 	if Azurion.SaveCfg and CanUseFiles then
 		pcall(function()
 			if isfile(Azurion.Folder .. "/" .. game.GameId .. ".txt") then
@@ -918,6 +1085,9 @@ function Azurion:Init()
 				})
 			end
 		end)
+	end
+	for _, Manager in ipairs(Azurion.Managers) do
+		Manager.OnInit()
 	end
 end
 
@@ -1025,6 +1195,32 @@ function Azurion:MakeWindow(WindowConfig)
 	local ToggleKey = WindowConfig.ToggleKey or Enum.KeyCode.LeftAlt
 	if type(ToggleKey) == "string" then
 		ToggleKey = Enum.KeyCode[ToggleKey] or Enum.KeyCode.LeftAlt
+	end
+
+	-- Choices made in the top bar menu are saved here and override the values above
+	if WindowConfig.SettingsMenu == nil then
+		WindowConfig.SettingsMenu = true
+	end
+	local SettingsFolder = WindowConfig.SettingsFolder or "ALConfigs"
+	local SettingsPath = SettingsFolder .. "/" .. string.gsub(WindowConfig.ConfigFolder, "[^%w%-_]", "_") .. "_ui.json"
+	local Saved = WindowConfig.SettingsMenu and ReadJson(SettingsPath) or {}
+	local ShowUser = WindowConfig.ShowUser ~= false
+	if type(Saved.ToggleKey) == "string" then
+		pcall(function() ToggleKey = Enum.KeyCode[Saved.ToggleKey] end)
+	end
+	if Saved.Theme and Azurion.Themes[Saved.Theme] then
+		Azurion:SetTheme(Saved.Theme)
+	end
+	if Saved.ShowUser ~= nil then
+		ShowUser = Saved.ShowUser
+	end
+	for _, Key in ipairs({"Notifications", "ConfirmClose", "FloatingButton"}) do
+		if Saved[Key] ~= nil then
+			WindowConfig[Key] = Saved[Key]
+		end
+	end
+	if Saved.CustomCursor ~= nil then
+		CursorEnabled = Saved.CustomCursor
 	end
 
 	-- Sizes
@@ -1191,61 +1387,60 @@ function Azurion:MakeWindow(WindowConfig)
 	local MinimizeBtn = MakeTopButton("minus")        -- hides the window (floating button / toggle key brings it back)
 	local CompactBtn = MakeTopButton(CompactIcon)    -- full window <-> small bar
 	local CloseBtn = MakeTopButton("x")               -- asks for confirmation, then closes for real
+	local SettingsBtn = MakeTopButton("settings")     -- opens the settings menu
 
-	local DividerA = AddThemeObject(SetProps(MakeElement("Frame"), {
-		Size = UDim2.new(0, 1, 1, 0),
-		Position = UDim2.new(1 / 3, 0, 0, 0)
-	}), "Stroke")
-	local DividerB = AddThemeObject(SetProps(MakeElement("Frame"), {
-		Size = UDim2.new(0, 1, 1, 0),
-		Position = UDim2.new(2 / 3, 0, 0, 0)
-	}), "Stroke")
+	local Dividers = {}
+	for Index = 1, 3 do
+		Dividers[Index] = AddThemeObject(SetProps(MakeElement("Frame"), {
+			Size = UDim2.new(0, 1, 1, 0)
+		}), "Stroke")
+	end
 
 	local TopButtons = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 7), {
-		Size = UDim2.new(0, 105, 0, 30),
-		Position = UDim2.new(1, -125, 0, 10),
 		Name = "TopButtons"
 	}), {
 		AddThemeObject(MakeElement("Stroke"), "Stroke"),
-		DividerA,
-		DividerB,
+		Dividers[1],
+		Dividers[2],
+		Dividers[3],
+		SettingsBtn,
 		MinimizeBtn,
 		CompactBtn,
 		CloseBtn
 	}), "Second")
 
-	-- Normal form: [ - ][ compact ][ x ]      Compact form (small bar): [ expand ][ x ]
+	-- Normal form: [ gear ][ - ][ compact ][ x ]      Compact form (small bar): [ expand ][ x ]
 	local function LayoutTopButtons()
-		if Compact then
-			MinimizeBtn.Visible = false
-			DividerB.Visible = false
-			TopButtons.Size = UDim2.new(0, 70, 0, 30)
-			TopButtons.Position = UDim2.new(1, -90, 0, 10)
-			CompactBtn.Size = UDim2.new(0.5, 0, 1, 0)
-			CompactBtn.Position = UDim2.new(0, 0, 0, 0)
-			CloseBtn.Size = UDim2.new(0.5, 0, 1, 0)
-			CloseBtn.Position = UDim2.new(0.5, 0, 0, 0)
-			DividerA.Position = UDim2.new(0.5, 0, 0, 0)
-		else
-			MinimizeBtn.Visible = true
-			DividerB.Visible = true
-			TopButtons.Size = UDim2.new(0, 105, 0, 30)
-			TopButtons.Position = UDim2.new(1, -125, 0, 10)
-			MinimizeBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
-			MinimizeBtn.Position = UDim2.new(0, 0, 0, 0)
-			CompactBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
-			CompactBtn.Position = UDim2.new(1 / 3, 0, 0, 0)
-			CloseBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
-			CloseBtn.Position = UDim2.new(2 / 3, 0, 0, 0)
-			DividerA.Position = UDim2.new(1 / 3, 0, 0, 0)
-			DividerB.Position = UDim2.new(2 / 3, 0, 0, 0)
+		local List = {}
+		if not Compact then
+			if WindowConfig.SettingsMenu then
+				table.insert(List, SettingsBtn)
+			end
+			table.insert(List, MinimizeBtn)
+		end
+		table.insert(List, CompactBtn)
+		table.insert(List, CloseBtn)
+
+		SettingsBtn.Visible = false
+		MinimizeBtn.Visible = false
+		local Width = 35 * #List
+		TopButtons.Size = UDim2.new(0, Width, 0, 30)
+		TopButtons.Position = UDim2.new(1, -Width - 20, 0, 10)
+		for Index, Button in ipairs(List) do
+			Button.Visible = true
+			Button.Size = UDim2.new(1 / #List, 0, 1, 0)
+			Button.Position = UDim2.new((Index - 1) / #List, 0, 0, 0)
+		end
+		for Index, Divider in ipairs(Dividers) do
+			Divider.Visible = Index < #List
+			Divider.Position = UDim2.new(Index / #List, 0, 0, 0)
 		end
 	end
 	LayoutTopButtons()
 
 	-- The drag area does not cover the buttons (avoids the "grab" cursor over them)
 	local DragPoint = SetProps(MakeElement("TFrame"), {
-		Size = UDim2.new(1, -135, 0, 50),
+		Size = UDim2.new(1, WindowConfig.SettingsMenu and -170 or -135, 0, 50),
 		Active = true,
 		Name = "DragPoint"
 	})
@@ -1273,7 +1468,8 @@ function Azurion:MakeWindow(WindowConfig)
 		TabHolder,
 		SetChildren(SetProps(MakeElement("TFrame"), {
 			Size = UDim2.new(1, 0, 0, 50),
-			Position = UDim2.new(0, 0, 1, -50)
+			Position = UDim2.new(0, 0, 1, -50),
+			Name = "UserInfo"
 		}), {
 			AddThemeObject(SetProps(MakeElement("Frame"), {
 				Size = UDim2.new(1, 0, 0, 1)
@@ -1391,18 +1587,11 @@ function Azurion:MakeWindow(WindowConfig)
 	MakePointerDrag(ResizeHandle, {
 		Begin = function()
 			ResizeStart = CurrentSize
-			CursorRequests.Drag = true
-			RefreshCursor()
 		end,
 		Move = function(Delta)
 			SetWindowSize(Vector2.new(ResizeStart.X + Delta.X, ResizeStart.Y + Delta.Y), true)
-		end,
-		End = function()
-			CursorRequests.Drag = nil
-			RefreshCursor()
 		end
 	})
-	BindHoverCursor(ResizeHandle)
 
 	------------------------------------------------------------------ window drag
 	local DragStartPos, DragStartAbs
@@ -1411,8 +1600,6 @@ function Azurion:MakeWindow(WindowConfig)
 			Begin = function()
 				DragStartPos = MainWindow.Position
 				DragStartAbs = MainWindow.AbsolutePosition
-				CursorRequests.Drag = true
-				RefreshCursor()
 			end,
 			Move = function(Delta)
 				local Screen = ScreenSize()
@@ -1423,13 +1610,8 @@ function Azurion:MakeWindow(WindowConfig)
 					DragStartPos.X.Scale, DragStartPos.X.Offset + (TargetX - DragStartAbs.X),
 					DragStartPos.Y.Scale, DragStartPos.Y.Offset + (TargetY - DragStartAbs.Y)
 				)
-			end,
-			End = function()
-				CursorRequests.Drag = nil
-				RefreshCursor()
 			end
 		})
-		BindHoverCursor(DragPoint)
 	end
 
 	------------------------------------------------------------------ floating button
@@ -1479,12 +1661,13 @@ function Azurion:MakeWindow(WindowConfig)
 
 	local function SetHidden(State, FromButton)
 		UIHidden = State
+		if State and WindowConfig.CloseSettings then
+			WindowConfig.CloseSettings()
+		end
 		HiddenByButton = State and FromButton == true
 		MainWindow.Visible = not State
 		if State then
-			CursorRequests.Hover = nil
 			CursorRequests.Drag = nil
-			RefreshCursor()
 		end
 		FloatButton.Visible = HiddenByButton and WindowConfig.FloatingButton
 	end
@@ -1495,8 +1678,6 @@ function Azurion:MakeWindow(WindowConfig)
 			FloatMoved = false
 			FloatStartPos = FloatButton.Position
 			FloatStartAbs = FloatButton.AbsolutePosition
-			CursorRequests.Drag = true
-			RefreshCursor()
 		end,
 		Move = function(Delta)
 			if Delta.Magnitude > 6 then
@@ -1514,14 +1695,11 @@ function Azurion:MakeWindow(WindowConfig)
 			end
 		end,
 		End = function()
-			CursorRequests.Drag = nil
-			RefreshCursor()
 			if not FloatMoved then
 				SetHidden(false)
 			end
 		end
 	})
-	BindHoverCursor(FloatButton)
 
 	------------------------------------------------------------------ minimize / compact / close
 	local function Toast(Config)
@@ -1570,7 +1748,7 @@ function Azurion:MakeWindow(WindowConfig)
 	AddConnection(CloseBtn.MouseButton1Up, AskClose)
 
 	AddConnection(UserInputService.InputBegan, function(Input)
-		if Input.KeyCode == ToggleKey and Loaded and not UserInputService:GetFocusedTextBox() then
+		if Input.KeyCode == ToggleKey and Loaded and not UserInputService:GetFocusedTextBox() and not (WindowConfig.Capturing and WindowConfig.Capturing()) then
 			SetHidden(not UIHidden, false)
 		end
 	end)
@@ -1581,6 +1759,9 @@ function Azurion:MakeWindow(WindowConfig)
 			return
 		end
 		Compact = State
+		if WindowConfig.CloseSettings then
+			WindowConfig.CloseSettings()
+		end
 		LayoutTopButtons()
 		if Compact then
 			ResizeHandle.Visible = false
@@ -1787,6 +1968,1325 @@ function Azurion:MakeWindow(WindowConfig)
 		Azurion:Destroy()
 	end
 
+	local TabFolders = setmetatable({}, {__mode = "k"})
+
+	--------------------------------------------------------------- elements
+	local function GetElements(ItemParent, Scope)
+		local ElementFunction = {}
+
+		-- Functions shared by all elements
+		local function AddCommon(Object, Frame, NameLabel, Config)
+			function Object:SetName(Text)
+				if NameLabel then
+					NameLabel.Text = tostring(Text)
+				end
+			end
+			function Object:SetCallback(Function)
+				Config.Callback = Function or function() end
+			end
+			function Object:SetVisible(State)
+				Frame.Visible = State and true or false
+			end
+			function Object:GetFrame()
+				return Frame
+			end
+			function Object:Destroy()
+				if Config.Flag and Azurion.Flags[Config.Flag] == Object then
+					Azurion.Flags[Config.Flag] = nil
+				end
+				Frame:Destroy()
+			end
+			return Object
+		end
+
+		-- Makes the element part of "Save all functions". Scope = nil (menus) or Ignore = true opt out.
+	local function Register(Object, Config)
+		if not Scope or Config.Ignore then
+			return
+		end
+		local Base = Config.Flag or (Scope .. "/" .. Config.Name)
+		local Key, Index = Base, 1
+		while Azurion.Registry[Key] do
+			Index = Index + 1
+			Key = Base .. "#" .. Index
+		end
+		Object.Key = Key
+		Azurion.Registry[Key] = Object
+		table.insert(Azurion.RegistryOrder, Key)
+	end
+
+	local function HoverEffects(Click, Frame)
+			AddConnection(Click.MouseEnter, function()
+				TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 3)}):Play()
+			end)
+			AddConnection(Click.MouseLeave, function()
+				TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = CurrentTheme().Second}):Play()
+			end)
+			AddConnection(Click.MouseButton1Up, function()
+				TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 3)}):Play()
+			end)
+			AddConnection(Click.MouseButton1Down, function()
+				TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 6)}):Play()
+			end)
+		end
+
+		---------------------------------------------------------- Label
+		function ElementFunction:AddLabel(Text)
+			local LabelFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 30),
+				BackgroundTransparency = 0.7,
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", Text, 15), {
+					Size = UDim2.new(1, -12, 1, 0),
+					Position = UDim2.new(0, 12, 0, 0),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke")
+			}), "Second")
+
+			local LabelFunction = {}
+			function LabelFunction:Set(ToChange)
+				LabelFrame.Content.Text = ToChange
+			end
+			return AddCommon(LabelFunction, LabelFrame, LabelFrame.Content, {})
+		end
+
+		---------------------------------------------------------- Divider
+		function ElementFunction:AddDivider()
+			local DividerFrame = SetProps(MakeElement("TFrame"), {
+				Size = UDim2.new(1, 0, 0, 8),
+				Parent = ItemParent
+			})
+			AddThemeObject(SetProps(MakeElement("Frame"), {
+				Size = UDim2.new(1, 0, 0, 1),
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 0, 0.5, 0),
+				Parent = DividerFrame
+			}), "Stroke")
+			return AddCommon({}, DividerFrame, nil, {})
+		end
+
+		---------------------------------------------------------- Paragraph
+		function ElementFunction:AddParagraph(Text, Content)
+			Text = Text or "Text"
+			Content = Content or "Content"
+
+			local ParagraphFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 30),
+				BackgroundTransparency = 0.7,
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", Text, 15), {
+					Size = UDim2.new(1, -12, 0, 14),
+					Position = UDim2.new(0, 12, 0, 10),
+					Font = Enum.Font.GothamBold,
+					Name = "Title"
+				}), "Text"),
+				AddThemeObject(SetProps(MakeElement("Label", "", 13), {
+					Size = UDim2.new(1, -24, 0, 0),
+					Position = UDim2.new(0, 12, 0, 26),
+					Font = Enum.Font.GothamSemibold,
+					Name = "Content",
+					TextWrapped = true
+				}), "TextDark"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke")
+			}), "Second")
+
+			AddConnection(ParagraphFrame.Content:GetPropertyChangedSignal("Text"), function()
+				ParagraphFrame.Content.Size = UDim2.new(1, -24, 0, ParagraphFrame.Content.TextBounds.Y)
+				ParagraphFrame.Size = UDim2.new(1, 0, 0, ParagraphFrame.Content.TextBounds.Y + 35)
+			end)
+
+			ParagraphFrame.Content.Text = Content
+
+			local ParagraphFunction = {}
+			function ParagraphFunction:Set(ToChange)
+				ParagraphFrame.Content.Text = ToChange
+			end
+			function ParagraphFunction:SetTitle(ToChange)
+				ParagraphFrame.Title.Text = ToChange
+			end
+			return AddCommon(ParagraphFunction, ParagraphFrame, ParagraphFrame.Title, {})
+		end
+
+		---------------------------------------------------------- Button
+		function ElementFunction:AddButton(ButtonConfig)
+			ButtonConfig = ButtonConfig or {}
+			ButtonConfig.Name = ButtonConfig.Name or "Button"
+			ButtonConfig.Callback = ButtonConfig.Callback or function() end
+			if ButtonConfig.Icon == nil then
+				ButtonConfig.Icon = "mouse-pointer-click"
+			end
+
+			local Button = {}
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local ButtonIcon = AddThemeObject(SetProps(MakeElement("Image", ButtonConfig.Icon), {
+				Size = UDim2.new(0, 20, 0, 20),
+				Position = UDim2.new(1, -30, 0, 7),
+				Name = "Icon"
+			}), "TextDark")
+
+			local ButtonFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 33),
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", ButtonConfig.Name, 15), {
+					Size = UDim2.new(1, -12, 1, 0),
+					Position = UDim2.new(0, 12, 0, 0),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				ButtonIcon,
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				Click
+			}), "Second")
+
+			HoverEffects(Click, ButtonFrame)
+
+			AddConnection(Click.MouseButton1Up, function()
+				task.spawn(function()
+					ButtonConfig.Callback()
+				end)
+			end)
+
+			function Button:Set(ButtonText)
+				ButtonFrame.Content.Text = ButtonText
+			end
+			function Button:SetIcon(Icon)
+				ApplyIcon(ButtonIcon, Icon)
+				ButtonIcon.Visible = Icon ~= false and Icon ~= nil and Icon ~= ""
+			end
+			function Button:Click()
+				task.spawn(function()
+					ButtonConfig.Callback()
+				end)
+			end
+
+			Button:SetIcon(ButtonConfig.Icon)
+			return AddCommon(Button, ButtonFrame, ButtonFrame.Content, ButtonConfig)
+		end
+
+		---------------------------------------------------------- Toggle
+		function ElementFunction:AddToggle(ToggleConfig)
+			ToggleConfig = ToggleConfig or {}
+			ToggleConfig.Name = ToggleConfig.Name or "Toggle"
+			ToggleConfig.Default = ToggleConfig.Default or false
+			ToggleConfig.Callback = ToggleConfig.Callback or function() end
+			ToggleConfig.Color = ToggleConfig.Color or Color3.fromRGB(9, 99, 195)
+			ToggleConfig.Flag = ToggleConfig.Flag or nil
+			ToggleConfig.Save = ToggleConfig.Save or false
+
+			local Toggle = {Value = ToggleConfig.Default, Save = ToggleConfig.Save, Type = "Toggle"}
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local ToggleBox = SetChildren(SetProps(MakeElement("RoundFrame", ToggleConfig.Color, 0, 4), {
+				Size = UDim2.new(0, 24, 0, 24),
+				Position = UDim2.new(1, -24, 0.5, 0),
+				AnchorPoint = Vector2.new(0.5, 0.5)
+			}), {
+				SetProps(MakeElement("Stroke"), {
+					Color = ToggleConfig.Color,
+					Name = "Stroke",
+					Transparency = 0.5
+				}),
+				SetProps(MakeElement("Image", "check"), {
+					Size = UDim2.new(0, 20, 0, 20),
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.new(0.5, 0, 0.5, 0),
+					ImageColor3 = Color3.fromRGB(255, 255, 255),
+					Name = "Ico"
+				}),
+			})
+
+			local ToggleFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 38),
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", ToggleConfig.Name, 15), {
+					Size = UDim2.new(1, -12, 1, 0),
+					Position = UDim2.new(0, 12, 0, 0),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				ToggleBox,
+				Click
+			}), "Second")
+
+			function Toggle:Set(Value)
+				Toggle.Value = Value
+				TweenService:Create(ToggleBox, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Toggle.Value and ToggleConfig.Color or CurrentTheme().Divider}):Play()
+				TweenService:Create(ToggleBox.Stroke, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Color = Toggle.Value and ToggleConfig.Color or CurrentTheme().Stroke}):Play()
+				TweenService:Create(ToggleBox.Ico, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {ImageTransparency = Toggle.Value and 0 or 1, Size = Toggle.Value and UDim2.new(0, 20, 0, 20) or UDim2.new(0, 8, 0, 8)}):Play()
+				ToggleConfig.Callback(Toggle.Value)
+			end
+
+			function Toggle:Toggle()
+				Toggle:Set(not Toggle.Value)
+			end
+
+			function Toggle:SetColor(Color)
+				ToggleConfig.Color = Color
+				Toggle:Set(Toggle.Value)
+			end
+
+			Toggle:Set(Toggle.Value)
+
+			HoverEffects(Click, ToggleFrame)
+			AddConnection(Click.MouseButton1Up, function()
+				Toggle:Set(not Toggle.Value)
+				Changed()
+			end)
+
+			if ToggleConfig.Flag then
+				Azurion.Flags[ToggleConfig.Flag] = Toggle
+			end
+			Register(Toggle, ToggleConfig)
+			return AddCommon(Toggle, ToggleFrame, ToggleFrame.Content, ToggleConfig)
+		end
+
+		---------------------------------------------------------- Slider
+		function ElementFunction:AddSlider(SliderConfig)
+			SliderConfig = SliderConfig or {}
+			SliderConfig.Name = SliderConfig.Name or "Slider"
+			SliderConfig.Min = SliderConfig.Min or 0
+			SliderConfig.Max = SliderConfig.Max or 100
+			SliderConfig.Increment = SliderConfig.Increment or 1
+			SliderConfig.Default = SliderConfig.Default or 50
+			SliderConfig.Callback = SliderConfig.Callback or function() end
+			SliderConfig.ValueName = SliderConfig.ValueName or ""
+			SliderConfig.Color = SliderConfig.Color or Color3.fromRGB(9, 149, 98)
+			SliderConfig.Flag = SliderConfig.Flag or nil
+			SliderConfig.Save = SliderConfig.Save or false
+
+			local Slider = {Value = SliderConfig.Default, Save = SliderConfig.Save, Type = "Slider"}
+
+			local SliderDrag = SetChildren(SetProps(MakeElement("RoundFrame", SliderConfig.Color, 0, 5), {
+				Size = UDim2.new(0, 0, 1, 0),
+				BackgroundTransparency = 0.3,
+				ClipsDescendants = true
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", "value", 13), {
+					Size = UDim2.new(1, -12, 0, 14),
+					Position = UDim2.new(0, 12, 0, 6),
+					Font = Enum.Font.GothamBold,
+					Name = "Value",
+					TextTransparency = 0
+				}), "Text")
+			})
+
+			local SliderBar = SetChildren(SetProps(MakeElement("RoundFrame", SliderConfig.Color, 0, 5), {
+				Size = UDim2.new(1, -24, 0, 26),
+				Position = UDim2.new(0, 12, 0, 30),
+				BackgroundTransparency = 0.9
+			}), {
+				SetProps(MakeElement("Stroke"), {
+					Color = SliderConfig.Color
+				}),
+				AddThemeObject(SetProps(MakeElement("Label", "value", 13), {
+					Size = UDim2.new(1, -12, 0, 14),
+					Position = UDim2.new(0, 12, 0, 6),
+					Font = Enum.Font.GothamBold,
+					Name = "Value",
+					TextTransparency = 0.8
+				}), "Text"),
+				SliderDrag
+			})
+
+			local SliderFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
+				Size = UDim2.new(1, 0, 0, 65),
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", SliderConfig.Name, 15), {
+					Size = UDim2.new(1, -12, 0, 14),
+					Position = UDim2.new(0, 12, 0, 10),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				SliderBar
+			}), "Second")
+
+			local function FromPointer(PointerX)
+				local Scale = math.clamp((PointerX - SliderBar.AbsolutePosition.X) / SliderBar.AbsoluteSize.X, 0, 1)
+				Slider:Set(SliderConfig.Min + ((SliderConfig.Max - SliderConfig.Min) * Scale))
+			end
+
+			MakePointerDrag(SliderBar, {
+				Begin = function(StartPos)
+					FromPointer(StartPos.X)
+				end,
+				Move = function(_, Current)
+					FromPointer(Current.X)
+				end,
+				End = function()
+					Changed()
+				end
+			})
+
+			function Slider:Set(Value)
+				self.Value = math.clamp(RoundTo(Value, SliderConfig.Increment), SliderConfig.Min, SliderConfig.Max)
+				local Range = SliderConfig.Max - SliderConfig.Min
+				local Scale = Range == 0 and 0 or (self.Value - SliderConfig.Min) / Range
+				TweenService:Create(SliderDrag, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = UDim2.fromScale(Scale, 1)}):Play()
+				SliderBar.Value.Text = tostring(self.Value) .. " " .. SliderConfig.ValueName
+				SliderDrag.Value.Text = tostring(self.Value) .. " " .. SliderConfig.ValueName
+				SliderConfig.Callback(self.Value)
+			end
+
+			function Slider:SetRange(Min, Max)
+				SliderConfig.Min = Min
+				SliderConfig.Max = Max
+				Slider:Set(Slider.Value)
+			end
+
+			Slider:Set(Slider.Value)
+			if SliderConfig.Flag then
+				Azurion.Flags[SliderConfig.Flag] = Slider
+			end
+			Register(Slider, SliderConfig)
+			return AddCommon(Slider, SliderFrame, SliderFrame.Content, SliderConfig)
+		end
+
+		---------------------------------------------------------- Dropdown
+		function ElementFunction:AddDropdown(DropdownConfig)
+			DropdownConfig = DropdownConfig or {}
+			DropdownConfig.Name = DropdownConfig.Name or "Dropdown"
+			DropdownConfig.Options = DropdownConfig.Options or {}
+			DropdownConfig.Default = DropdownConfig.Default or ""
+			DropdownConfig.Callback = DropdownConfig.Callback or function() end
+			DropdownConfig.Flag = DropdownConfig.Flag or nil
+			DropdownConfig.Save = DropdownConfig.Save or false
+
+			local Dropdown = {Value = DropdownConfig.Default, Options = DropdownConfig.Options, Buttons = {}, Toggled = false, Type = "Dropdown", Save = DropdownConfig.Save}
+			local MaxElements = 5
+
+			if not table.find(Dropdown.Options, Dropdown.Value) then
+				Dropdown.Value = "..."
+			end
+
+			local DropdownList = MakeElement("List")
+
+			local DropdownContainer = AddThemeObject(SetProps(SetChildren(MakeElement("ScrollFrame", Color3.fromRGB(40, 40, 40), 4), {
+				DropdownList
+			}), {
+				Parent = ItemParent,
+				Position = UDim2.new(0, 0, 0, 38),
+				Size = UDim2.new(1, 0, 1, -38),
+				ClipsDescendants = true
+			}), "Divider")
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local DropdownFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 38),
+				Parent = ItemParent,
+				ClipsDescendants = true
+			}), {
+				DropdownContainer,
+				SetProps(SetChildren(MakeElement("TFrame"), {
+					AddThemeObject(SetProps(MakeElement("Label", DropdownConfig.Name, 15), {
+						Size = UDim2.new(1, -12, 1, 0),
+						Position = UDim2.new(0, 12, 0, 0),
+						Font = Enum.Font.GothamBold,
+						Name = "Content"
+					}), "Text"),
+					AddThemeObject(SetProps(MakeElement("Image", "chevron-down"), {
+						Size = UDim2.new(0, 20, 0, 20),
+						AnchorPoint = Vector2.new(0, 0.5),
+						Position = UDim2.new(1, -30, 0.5, 0),
+						Name = "Ico"
+					}), "TextDark"),
+					AddThemeObject(SetProps(MakeElement("Label", "Selecionado", 13), {
+						Size = UDim2.new(1, -40, 1, 0),
+						Font = Enum.Font.Gotham,
+						Name = "Selected",
+						TextXAlignment = Enum.TextXAlignment.Right
+					}), "TextDark"),
+					AddThemeObject(SetProps(MakeElement("Frame"), {
+						Size = UDim2.new(1, 0, 0, 1),
+						Position = UDim2.new(0, 0, 1, -1),
+						Name = "Line",
+						Visible = false
+					}), "Stroke"),
+					Click
+				}), {
+					Size = UDim2.new(1, 0, 0, 38),
+					ClipsDescendants = true,
+					Name = "F"
+				}),
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				MakeElement("Corner")
+			}), "Second")
+
+			AddConnection(DropdownList:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+				DropdownContainer.CanvasSize = UDim2.new(0, 0, 0, DropdownList.AbsoluteContentSize.Y)
+			end)
+
+			local function AddOptions(Options)
+				for _, Option in pairs(Options) do
+					local OptionBtn = AddThemeObject(SetProps(SetChildren(MakeElement("Button"), {
+						MakeElement("Corner", 0, 6),
+						AddThemeObject(SetProps(MakeElement("Label", Option, 13, 0.4), {
+							Position = UDim2.new(0, 8, 0, 0),
+							Size = UDim2.new(1, -8, 1, 0),
+							Name = "Title"
+						}), "Text")
+					}), {
+						Parent = DropdownContainer,
+						Size = UDim2.new(1, 0, 0, 28),
+						BackgroundTransparency = 1,
+						ClipsDescendants = true
+					}), "Divider")
+
+					AddConnection(OptionBtn.MouseButton1Click, function()
+						Dropdown:Set(Option)
+						Changed()
+					end)
+
+					Dropdown.Buttons[Option] = OptionBtn
+				end
+			end
+
+			local function ResetButtons()
+				for _, v in pairs(Dropdown.Buttons) do
+					TweenService:Create(v, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
+					TweenService:Create(v.Title, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {TextTransparency = 0.4}):Play()
+				end
+			end
+
+			function Dropdown:Refresh(Options, Delete)
+				Options = Options or {}
+				local Copy = {}
+				for i, v in ipairs(Options) do
+					Copy[i] = v
+				end
+				if Delete then
+					for _, v in pairs(Dropdown.Buttons) do
+						v:Destroy()
+					end
+					Dropdown.Buttons = {}
+					Dropdown.Options = {}
+				end
+				for _, v in ipairs(Copy) do
+					table.insert(Dropdown.Options, v)
+				end
+				AddOptions(Copy)
+			end
+
+			function Dropdown:Set(Value)
+				if not table.find(Dropdown.Options, Value) then
+					Dropdown.Value = "..."
+					DropdownFrame.F.Selected.Text = Dropdown.Value
+					ResetButtons()
+					return
+				end
+
+				Dropdown.Value = Value
+				DropdownFrame.F.Selected.Text = Dropdown.Value
+
+				ResetButtons()
+				TweenService:Create(Dropdown.Buttons[Value], TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {BackgroundTransparency = 0}):Play()
+				TweenService:Create(Dropdown.Buttons[Value].Title, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {TextTransparency = 0}):Play()
+				return DropdownConfig.Callback(Dropdown.Value)
+			end
+
+			function Dropdown:Get()
+				return Dropdown.Value
+			end
+
+			AddConnection(Click.MouseButton1Click, function()
+				Dropdown.Toggled = not Dropdown.Toggled
+				DropdownFrame.F.Line.Visible = Dropdown.Toggled
+				TweenService:Create(DropdownFrame.F.Ico, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Rotation = Dropdown.Toggled and 180 or 0}):Play()
+				if #Dropdown.Options > MaxElements then
+					TweenService:Create(DropdownFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Dropdown.Toggled and UDim2.new(1, 0, 0, 38 + (MaxElements * 28)) or UDim2.new(1, 0, 0, 38)}):Play()
+				else
+					TweenService:Create(DropdownFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Dropdown.Toggled and UDim2.new(1, 0, 0, DropdownList.AbsoluteContentSize.Y + 38) or UDim2.new(1, 0, 0, 38)}):Play()
+				end
+			end)
+
+			local InitialOptions = Dropdown.Options
+			Dropdown.Options = {}
+			Dropdown:Refresh(InitialOptions, false)
+			Dropdown:Set(Dropdown.Value)
+			if DropdownConfig.Flag then
+				Azurion.Flags[DropdownConfig.Flag] = Dropdown
+			end
+			Register(Dropdown, DropdownConfig)
+			return AddCommon(Dropdown, DropdownFrame, DropdownFrame.F.Content, DropdownConfig)
+		end
+
+		---------------------------------------------------------- Bind
+		function ElementFunction:AddBind(BindConfig)
+			BindConfig = BindConfig or {}
+			BindConfig.Name = BindConfig.Name or "Keybind"
+			BindConfig.Default = BindConfig.Default or Enum.KeyCode.Unknown
+			BindConfig.Hold = BindConfig.Hold or false
+			BindConfig.Callback = BindConfig.Callback or function() end
+			BindConfig.Flag = BindConfig.Flag or nil
+			BindConfig.Save = BindConfig.Save or false
+
+			local Bind = {Value = nil, Binding = false, Type = "Bind", Save = BindConfig.Save}
+			local Holding = false
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local BindBox = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
+				Size = UDim2.new(0, 24, 0, 24),
+				Position = UDim2.new(1, -12, 0.5, 0),
+				AnchorPoint = Vector2.new(1, 0.5)
+			}), {
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				AddThemeObject(SetProps(MakeElement("Label", BindConfig.Name, 14), {
+					Size = UDim2.new(1, 0, 1, 0),
+					Font = Enum.Font.GothamBold,
+					TextXAlignment = Enum.TextXAlignment.Center,
+					Name = "Value"
+				}), "Text")
+			}), "Main")
+
+			local BindFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 38),
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", BindConfig.Name, 15), {
+					Size = UDim2.new(1, -12, 1, 0),
+					Position = UDim2.new(0, 12, 0, 0),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				BindBox,
+				Click
+			}), "Second")
+
+			AddConnection(BindBox.Value:GetPropertyChangedSignal("Text"), function()
+				TweenService:Create(BindBox, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, BindBox.Value.TextBounds.X + 16, 0, 24)}):Play()
+			end)
+
+			AddConnection(Click.InputEnded, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					if Bind.Binding then return end
+					Bind.Binding = true
+					BindBox.Value.Text = ""
+				end
+			end)
+
+			AddConnection(UserInputService.InputBegan, function(Input)
+				if UserInputService:GetFocusedTextBox() then return end
+				if (Input.KeyCode.Name == Bind.Value or Input.UserInputType.Name == Bind.Value) and not Bind.Binding then
+					if BindConfig.Hold then
+						Holding = true
+						BindConfig.Callback(Holding)
+					else
+						BindConfig.Callback()
+					end
+				elseif Bind.Binding then
+					local Key
+					pcall(function()
+						if not CheckKey(BlacklistedKeys, Input.KeyCode) then
+							Key = Input.KeyCode
+						end
+					end)
+					pcall(function()
+						if CheckKey(WhitelistedMouse, Input.UserInputType) and not Key then
+							Key = Input.UserInputType
+						end
+					end)
+					Key = Key or Bind.Value
+					Bind:Set(Key)
+					Changed()
+				end
+			end)
+
+			AddConnection(UserInputService.InputEnded, function(Input)
+				if Input.KeyCode.Name == Bind.Value or Input.UserInputType.Name == Bind.Value then
+					if BindConfig.Hold and Holding then
+						Holding = false
+						BindConfig.Callback(Holding)
+					end
+				end
+			end)
+
+			HoverEffects(Click, BindFrame)
+
+			function Bind:Set(Key)
+				Bind.Binding = false
+				Bind.Value = Key or Bind.Value
+				Bind.Value = Bind.Value.Name or Bind.Value
+				BindBox.Value.Text = Bind.Value
+				if BindConfig.Changed then
+					BindConfig.Changed(Bind.Value)
+				end
+			end
+
+			Bind:Set(BindConfig.Default)
+			if BindConfig.Flag then
+				Azurion.Flags[BindConfig.Flag] = Bind
+			end
+			Register(Bind, BindConfig)
+			return AddCommon(Bind, BindFrame, BindFrame.Content, BindConfig)
+		end
+
+		---------------------------------------------------------- Textbox
+		function ElementFunction:AddTextbox(TextboxConfig)
+			TextboxConfig = TextboxConfig or {}
+			TextboxConfig.Name = TextboxConfig.Name or "Textbox"
+			TextboxConfig.Default = TextboxConfig.Default or ""
+			TextboxConfig.Placeholder = TextboxConfig.Placeholder or "Type here..."
+			TextboxConfig.TextDisappear = TextboxConfig.TextDisappear or false
+			TextboxConfig.Callback = TextboxConfig.Callback or function() end
+			TextboxConfig.Flag = TextboxConfig.Flag or nil
+			TextboxConfig.Save = TextboxConfig.Save or false
+
+			local Textbox = {Value = TextboxConfig.Default, Save = TextboxConfig.Save, Type = "Textbox"}
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local TextboxActual = AddThemeObject(Create("TextBox", {
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+				TextColor3 = Color3.fromRGB(255, 255, 255),
+				PlaceholderColor3 = Color3.fromRGB(210, 210, 210),
+				PlaceholderText = TextboxConfig.Placeholder,
+				Font = Enum.Font.GothamSemibold,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextSize = 14,
+				ClearTextOnFocus = false
+			}), "Text")
+
+			local TextContainer = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
+				Size = UDim2.new(0, 24, 0, 24),
+				Position = UDim2.new(1, -12, 0.5, 0),
+				AnchorPoint = Vector2.new(1, 0.5)
+			}), {
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				TextboxActual
+			}), "Main")
+
+			local TextboxFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 38),
+				Parent = ItemParent
+			}), {
+				AddThemeObject(SetProps(MakeElement("Label", TextboxConfig.Name, 15), {
+					Size = UDim2.new(1, -12, 1, 0),
+					Position = UDim2.new(0, 12, 0, 0),
+					Font = Enum.Font.GothamBold,
+					Name = "Content"
+				}), "Text"),
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+				TextContainer,
+				Click
+			}), "Second")
+
+			AddConnection(TextboxActual:GetPropertyChangedSignal("Text"), function()
+				local Width = math.clamp(TextboxActual.TextBounds.X + 16, 24, 220)
+				TweenService:Create(TextContainer, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, Width, 0, 24)}):Play()
+			end)
+
+			AddConnection(TextboxActual.FocusLost, function()
+				Textbox.Value = TextboxActual.Text
+				TextboxConfig.Callback(TextboxActual.Text)
+				Changed()
+				if TextboxConfig.TextDisappear then
+					TextboxActual.Text = ""
+				end
+			end)
+
+			function Textbox:Set(Text)
+				Textbox.Value = tostring(Text)
+				TextboxActual.Text = Textbox.Value
+				TextboxConfig.Callback(Textbox.Value)
+			end
+
+			function Textbox:Get()
+				return TextboxActual.Text
+			end
+
+			function Textbox:SetPlaceholder(Text)
+				TextboxActual.PlaceholderText = tostring(Text)
+			end
+
+			TextboxActual.Text = TextboxConfig.Default
+
+			HoverEffects(Click, TextboxFrame)
+			AddConnection(Click.MouseButton1Up, function()
+				TextboxActual:CaptureFocus()
+			end)
+
+			if TextboxConfig.Flag then
+				Azurion.Flags[TextboxConfig.Flag] = Textbox
+			end
+			Register(Textbox, TextboxConfig)
+			return AddCommon(Textbox, TextboxFrame, TextboxFrame.Content, TextboxConfig)
+		end
+
+		---------------------------------------------------------- Colorpicker
+		function ElementFunction:AddColorpicker(ColorpickerConfig)
+			ColorpickerConfig = ColorpickerConfig or {}
+			ColorpickerConfig.Name = ColorpickerConfig.Name or "Color picker"
+			ColorpickerConfig.Default = ColorpickerConfig.Default or Color3.fromRGB(255, 255, 255)
+			ColorpickerConfig.Callback = ColorpickerConfig.Callback or function() end
+			ColorpickerConfig.Flag = ColorpickerConfig.Flag or nil
+			ColorpickerConfig.Save = ColorpickerConfig.Save or false
+
+			local ColorH, ColorS, ColorV = Color3.toHSV(ColorpickerConfig.Default)
+			local Colorpicker = {Value = ColorpickerConfig.Default, Toggled = false, Type = "Colorpicker", Save = ColorpickerConfig.Save}
+
+			local ColorSelection = Create("ImageLabel", {
+				Size = UDim2.new(0, 18, 0, 18),
+				Position = UDim2.new(ColorS, 0, 1 - ColorV, 0),
+				ScaleType = Enum.ScaleType.Fit,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				BackgroundTransparency = 1,
+				ImageColor3 = Color3.fromRGB(255, 255, 255)
+			})
+			ApplyIcon(ColorSelection, "circle")
+
+			local HueSelection = Create("ImageLabel", {
+				Size = UDim2.new(0, 18, 0, 18),
+				Position = UDim2.new(0.5, 0, 1 - ColorH, 0),
+				ScaleType = Enum.ScaleType.Fit,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				BackgroundTransparency = 1,
+				ImageColor3 = Color3.fromRGB(255, 255, 255)
+			})
+			ApplyIcon(HueSelection, "circle")
+
+			local Color = Create("ImageLabel", {
+				Size = UDim2.new(1, -25, 1, 0),
+				Visible = false,
+				Image = "rbxassetid://4155801252",
+				BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
+			}, {
+				Create("UICorner", {CornerRadius = UDim.new(0, 5)}),
+				ColorSelection
+			})
+
+			local Hue = Create("Frame", {
+				Size = UDim2.new(0, 20, 1, 0),
+				Position = UDim2.new(1, -20, 0, 0),
+				Visible = false
+			}, {
+				Create("UIGradient", {Rotation = 270, Color = ColorSequence.new{ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 0, 4)), ColorSequenceKeypoint.new(0.20, Color3.fromRGB(234, 255, 0)), ColorSequenceKeypoint.new(0.40, Color3.fromRGB(21, 255, 0)), ColorSequenceKeypoint.new(0.60, Color3.fromRGB(0, 255, 255)), ColorSequenceKeypoint.new(0.80, Color3.fromRGB(0, 17, 255)), ColorSequenceKeypoint.new(0.90, Color3.fromRGB(255, 0, 251)), ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 0, 4))}}),
+				Create("UICorner", {CornerRadius = UDim.new(0, 5)}),
+				HueSelection
+			})
+
+			local ColorpickerContainer = Create("Frame", {
+				Position = UDim2.new(0, 0, 0, 32),
+				Size = UDim2.new(1, 0, 1, -32),
+				BackgroundTransparency = 1,
+				ClipsDescendants = true
+			}, {
+				Hue,
+				Color,
+				Create("UIPadding", {
+					PaddingLeft = UDim.new(0, 35),
+					PaddingRight = UDim.new(0, 35),
+					PaddingBottom = UDim.new(0, 10),
+					PaddingTop = UDim.new(0, 17)
+				})
+			})
+
+			local Click = SetProps(MakeElement("Button"), {
+				Size = UDim2.new(1, 0, 1, 0)
+			})
+
+			local ColorpickerBox = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
+				Size = UDim2.new(0, 24, 0, 24),
+				Position = UDim2.new(1, -12, 0.5, 0),
+				AnchorPoint = Vector2.new(1, 0.5)
+			}), {
+				AddThemeObject(MakeElement("Stroke"), "Stroke")
+			}), "Main")
+
+			local ColorpickerFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
+				Size = UDim2.new(1, 0, 0, 38),
+				Parent = ItemParent
+			}), {
+				SetProps(SetChildren(MakeElement("TFrame"), {
+					AddThemeObject(SetProps(MakeElement("Label", ColorpickerConfig.Name, 15), {
+						Size = UDim2.new(1, -12, 1, 0),
+						Position = UDim2.new(0, 12, 0, 0),
+						Font = Enum.Font.GothamBold,
+						Name = "Content"
+					}), "Text"),
+					ColorpickerBox,
+					Click,
+					AddThemeObject(SetProps(MakeElement("Frame"), {
+						Size = UDim2.new(1, 0, 0, 1),
+						Position = UDim2.new(0, 0, 1, -1),
+						Name = "Line",
+						Visible = false
+					}), "Stroke"),
+				}), {
+					Size = UDim2.new(1, 0, 0, 38),
+					ClipsDescendants = true,
+					Name = "F"
+				}),
+				ColorpickerContainer,
+				AddThemeObject(MakeElement("Stroke"), "Stroke"),
+			}), "Second")
+
+			AddConnection(Click.MouseButton1Click, function()
+				Colorpicker.Toggled = not Colorpicker.Toggled
+				TweenService:Create(ColorpickerFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Colorpicker.Toggled and UDim2.new(1, 0, 0, 148) or UDim2.new(1, 0, 0, 38)}):Play()
+				Color.Visible = Colorpicker.Toggled
+				Hue.Visible = Colorpicker.Toggled
+				ColorpickerFrame.F.Line.Visible = Colorpicker.Toggled
+			end)
+
+			local function UpdateColorPicker()
+				local NewColor = Color3.fromHSV(ColorH, ColorS, ColorV)
+				ColorpickerBox.BackgroundColor3 = NewColor
+				Color.BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
+				Colorpicker.Value = NewColor
+				ColorpickerConfig.Callback(NewColor)
+			end
+
+			MakePointerDrag(Color, {
+				Begin = function(StartPos)
+					ColorS = math.clamp((StartPos.X - Color.AbsolutePosition.X) / Color.AbsoluteSize.X, 0, 1)
+					ColorV = 1 - math.clamp((StartPos.Y - Color.AbsolutePosition.Y) / Color.AbsoluteSize.Y, 0, 1)
+					ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
+					UpdateColorPicker()
+				end,
+				Move = function(_, Current)
+					ColorS = math.clamp((Current.X - Color.AbsolutePosition.X) / Color.AbsoluteSize.X, 0, 1)
+					ColorV = 1 - math.clamp((Current.Y - Color.AbsolutePosition.Y) / Color.AbsoluteSize.Y, 0, 1)
+					ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
+					UpdateColorPicker()
+				end,
+				End = function()
+					Changed()
+				end
+			})
+
+			MakePointerDrag(Hue, {
+				Begin = function(StartPos)
+					local HueY = math.clamp((StartPos.Y - Hue.AbsolutePosition.Y) / Hue.AbsoluteSize.Y, 0, 1)
+					HueSelection.Position = UDim2.new(0.5, 0, HueY, 0)
+					ColorH = 1 - HueY
+					UpdateColorPicker()
+				end,
+				Move = function(_, Current)
+					local HueY = math.clamp((Current.Y - Hue.AbsolutePosition.Y) / Hue.AbsoluteSize.Y, 0, 1)
+					HueSelection.Position = UDim2.new(0.5, 0, HueY, 0)
+					ColorH = 1 - HueY
+					UpdateColorPicker()
+				end,
+				End = function()
+					Changed()
+				end
+			})
+
+			function Colorpicker:Set(Value)
+				ColorH, ColorS, ColorV = Color3.toHSV(Value)
+				ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
+				HueSelection.Position = UDim2.new(0.5, 0, 1 - ColorH, 0)
+				Color.BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
+				Colorpicker.Value = Value
+				ColorpickerBox.BackgroundColor3 = Value
+				ColorpickerConfig.Callback(Value)
+			end
+
+			Colorpicker:Set(Colorpicker.Value)
+			if ColorpickerConfig.Flag then
+				Azurion.Flags[ColorpickerConfig.Flag] = Colorpicker
+			end
+			Register(Colorpicker, ColorpickerConfig)
+			return AddCommon(Colorpicker, ColorpickerFrame, ColorpickerFrame.F.Content, ColorpickerConfig)
+		end
+
+	---------------------------------------------------------- Config manager
+	--   Mode = "Auto" (default): a "Save all functions" toggle. While on, every change is saved
+	--          and everything is applied again on the next execution (in Azurion:Init()).
+	--   Mode = "Manual": the user names, saves, loads and deletes configs.
+	--          AutoLoad = true (load the last one used) | false (never) | nil (the user chooses)
+	--   Folder defaults to the tab's ConfigFolder, then the window's ConfigFolder.
+	function ElementFunction:AddConfigManager(ManagerConfig)
+		ManagerConfig = ManagerConfig or {}
+		local Folder = ManagerConfig.Folder or TabFolders[ItemParent] or WindowConfig.ConfigFolder
+		local Prefix = Folder .. "/" .. tostring(game.GameId)
+		local Manager = {Folder = Folder}
+
+		local function Notify(Content, Type)
+			Toast({Name = "Configs", Content = Content, Type = Type or "Success", Time = 3})
+		end
+
+		local function Ready()
+			if not CanUseFiles then
+				Notify("Your executor has no file functions (writefile/readfile).", "Error")
+			end
+			return CanUseFiles
+		end
+
+		if (ManagerConfig.Mode or "Auto") == "Auto" then
+			local Path = Prefix .. "_all.json"
+			local File = ReadJson(Path)
+			local Enabled = ManagerConfig.Default == true
+			if File and File.Enabled ~= nil then
+				Enabled = File.Enabled
+			end
+			-- Until Init applies the file, nothing may overwrite it
+			local Applied = File == nil or Azurion.Initialized
+
+			function Manager:Save()
+				if not Ready() then
+					return false
+				end
+				return WriteJson(Folder, Path, {Enabled = Enabled, Data = Snapshot()})
+			end
+			function Manager:Load()
+				local Current = ReadJson(Path)
+				if Current and type(Current.Data) == "table" then
+					Apply(Current.Data)
+					return true
+				end
+				return false
+			end
+			function Manager.OnChanged()
+				if Enabled and Applied then
+					Manager:Save()
+				end
+			end
+			function Manager.OnInit()
+				if Enabled then
+					Manager:Load()
+				end
+				Applied = true
+			end
+
+			local UserReady = false
+			Manager.Toggle = self:AddToggle({
+				Name = ManagerConfig.Name or "Save all functions",
+				Default = Enabled,
+				Ignore = true,
+				Callback = function(Value)
+					Enabled = Value
+					if UserReady then
+						Applied = true
+						if Manager:Save() then
+							Notify(Value and ("Saving everything in " .. Folder) or "Automatic saving turned off.")
+						end
+					end
+				end
+			})
+			UserReady = true
+		else
+			local IndexPath = Prefix .. "_index.json"
+			local Index = ReadJson(IndexPath) or {}
+			Index.List = Index.List or {}
+
+			local function ConfigPath(Name)
+				return Prefix .. "_cfg_" .. Name .. ".json"
+			end
+			local function Clean(Name)
+				return (string.match((string.gsub(tostring(Name or ""), "[^%w%-_ ]", "")), "^%s*(.-)%s*$"))
+			end
+			local function SaveIndex()
+				return WriteJson(Folder, IndexPath, Index)
+			end
+
+			local NameBox, List
+			local Selected = Index.Last
+
+			local function RefreshList()
+				List:Refresh(Index.List, true)
+				List:Set(Selected or "...")
+			end
+
+			function Manager:List()
+				return table.clone(Index.List)
+			end
+			function Manager:Save(Name)
+				Name = Clean(Name)
+				if Name == "" or not Ready() then
+					return false
+				end
+				if not WriteJson(Folder, ConfigPath(Name), Snapshot()) then
+					return false
+				end
+				if not table.find(Index.List, Name) then
+					table.insert(Index.List, Name)
+				end
+				Index.Last, Selected = Name, Name
+				SaveIndex()
+				RefreshList()
+				return true
+			end
+			function Manager:Load(Name)
+				Name = Clean(Name)
+				local Data = Name ~= "" and ReadJson(ConfigPath(Name))
+				if not Data then
+					return false
+				end
+				Apply(Data)
+				Index.Last, Selected = Name, Name
+				SaveIndex()
+				return true
+			end
+			function Manager:Delete(Name)
+				Name = Clean(Name)
+				local Position = table.find(Index.List, Name)
+				if not Position or not Ready() then
+					return false
+				end
+				table.remove(Index.List, Position)
+				pcall(function()
+					if delfile then
+						delfile(ConfigPath(Name))
+					end
+				end)
+				if Index.Last == Name then
+					Index.Last = nil
+				end
+				Selected = nil
+				SaveIndex()
+				RefreshList()
+				return true
+			end
+			function Manager.OnChanged()
+			end
+			function Manager.OnInit()
+				local Auto = ManagerConfig.AutoLoad
+				if Auto == nil then
+					Auto = Index.AutoLoad == true
+				end
+				if Auto and Index.Last then
+					Manager:Load(Index.Last)
+				end
+			end
+
+			NameBox = self:AddTextbox({Name = "Config name", Placeholder = "name", Ignore = true})
+			List = self:AddDropdown({
+				Name = "Saved configs",
+				Options = table.clone(Index.List),
+				Default = Selected,
+				Ignore = true,
+				Callback = function(Value)
+					Selected = Value
+				end
+			})
+			self:AddButton({Name = "Save", Icon = "save", Callback = function()
+				local Name = Clean(NameBox:Get())
+				if Name == "" then
+					Name = Selected or ""
+				end
+				if Name == "" then
+					Notify("Type a name for the config.", "Warning")
+				elseif Manager:Save(Name) then
+					Notify("Saved \"" .. Name .. "\".")
+				end
+			end})
+			self:AddButton({Name = "Load", Icon = "folder-open", Callback = function()
+				if Manager:Load(Selected) then
+					Notify("Loaded \"" .. Selected .. "\".")
+				else
+					Notify("Pick a saved config first.", "Warning")
+				end
+			end})
+			self:AddButton({Name = "Delete", Icon = "trash-2", Callback = function()
+				local Name = Selected
+				if Manager:Delete(Name) then
+					Notify("Deleted \"" .. Name .. "\".")
+				else
+					Notify("Pick a saved config first.", "Warning")
+				end
+			end})
+			if ManagerConfig.AutoLoad == nil then
+				self:AddToggle({
+					Name = "Auto load last config",
+					Default = Index.AutoLoad == true,
+					Ignore = true,
+					Callback = function(Value)
+						if (Index.AutoLoad == true) ~= Value then
+							Index.AutoLoad = Value
+							SaveIndex()
+						end
+					end
+				})
+			end
+		end
+
+		table.insert(Azurion.Managers, Manager)
+		-- added after Init: apply right away
+		if Azurion.Initialized then
+			Manager.OnInit()
+		end
+		return Manager
+	end
+
+	return ElementFunction
+end
+
+
+	------------------------------------------------------------------ settings menu (top bar)
+	local SettingsPanel, ToggleBind
+	local function CloseSettings()
+		if SettingsPanel then
+			SettingsPanel.Visible = false
+		end
+	end
+
+	local UserInfo = WindowStuff.UserInfo
+	local function SetUserVisible(State)
+		ShowUser = State and true or false
+		UserInfo.Visible = ShowUser
+		TabHolder.Size = UDim2.new(1, 0, 1, ShowUser and -94 or -44)
+	end
+	SetUserVisible(ShowUser)
+
+	local function BuildSettings()
+		local Ready = false
+		-- signal handlers have no guaranteed order: ignore the toggle key right after rebinding it
+		local ReboundAt = 0
+		local function Store(Key, Value)
+			if Ready then
+				Saved[Key] = Value
+				WriteJson(SettingsFolder, SettingsPath, Saved)
+			end
+		end
+
+		-- a TextButton so that clicks don't reach what is behind the menu
+		SettingsPanel = AddThemeObject(SetProps(MakeElement("Button"), {
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -10, 0, 50),
+			Size = UDim2.new(0, 260, 1, -58),
+			BackgroundTransparency = 0,
+			ClipsDescendants = true,
+			Visible = false,
+			ZIndex = 100,
+			Name = "Blocker",
+			Parent = MainWindow
+		}), "Main")
+		Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = SettingsPanel})
+		AddThemeObject(Create("UIStroke", {
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+			Parent = SettingsPanel
+		}), "Stroke")
+		MenuPanels[SettingsPanel] = true
+
+		local Scroll = AddThemeObject(SetChildren(SetProps(MakeElement("ScrollFrame", Color3.fromRGB(255, 255, 255), 3), {
+			Size = UDim2.new(1, 0, 1, 0),
+			Parent = SettingsPanel
+		}), {
+			MakeElement("List", 0, 6),
+			MakeElement("Padding", 8, 8, 8, 8)
+		}), "Divider")
+		AddConnection(Scroll.UIListLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+			Scroll.CanvasSize = UDim2.new(0, 0, 0, Scroll.UIListLayout.AbsoluteContentSize.Y + 16)
+		end)
+
+		local Menu = GetElements(Scroll, nil)
+
+		ToggleBind = Menu:AddBind({
+			Name = "Minimize key",
+			Default = ToggleKey,
+			Changed = function(Name)
+				if not Ready then
+					return
+				end
+				local Found, Key = pcall(function() return Enum.KeyCode[Name] end)
+				if Found and Key then
+					ToggleKey = Key
+					ReboundAt = os.clock()
+					Store("ToggleKey", Name)
+				else
+					-- mouse buttons can't open the window: keep the previous key
+					Ready = false
+					ToggleBind:Set(ToggleKey)
+					Ready = true
+				end
+			end
+		})
+
+		local Names = {}
+		for Name in pairs(Azurion.Themes) do
+			table.insert(Names, Name)
+		end
+		table.sort(Names)
+		Menu:AddDropdown({
+			Name = "Theme",
+			Options = Names,
+			Default = Azurion.SelectedTheme,
+			Callback = function(Name)
+				if Ready then
+					Azurion:SetTheme(Name)
+					Store("Theme", Name)
+				end
+			end
+		})
+
+		local function Option(Name, Key, Default, Callback)
+			Menu:AddToggle({
+				Name = Name,
+				Default = Default,
+				Callback = function(Value)
+					if Ready then
+						Callback(Value)
+						Store(Key, Value)
+					end
+				end
+			})
+		end
+		Option("Show user", "ShowUser", ShowUser, SetUserVisible)
+		Option("Floating button", "FloatingButton", WindowConfig.FloatingButton, function(Value)
+			Window:SetFloatingButton(Value)
+		end)
+		Option("Notifications", "Notifications", WindowConfig.Notifications, function(Value)
+			Window:SetNotifications(Value)
+		end)
+		Option("Confirm on close", "ConfirmClose", WindowConfig.ConfirmClose, function(Value)
+			Window:SetConfirmClose(Value)
+		end)
+		Option("Custom cursor", "CustomCursor", CursorEnabled, function(Value)
+			CursorEnabled = Value
+		end)
+		Ready = true
+		WindowConfig.Capturing = function()
+			return ToggleBind.Binding or os.clock() - ReboundAt < 0.1
+		end
+
+		AddConnection(SettingsBtn.MouseButton1Up, function()
+			SettingsPanel.Visible = not SettingsPanel.Visible
+		end)
+
+		-- click anywhere outside the menu closes it
+		AddConnection(UserInputService.InputBegan, function(Input)
+			local Type = Input.UserInputType
+			if not SettingsPanel.Visible or (Type ~= Enum.UserInputType.MouseButton1 and Type ~= Enum.UserInputType.Touch) then
+				return
+			end
+			local Point = Vector2.new(Input.Position.X, Input.Position.Y)
+			if not Contains(SettingsPanel, Point) and not Contains(SettingsBtn, Point) and not ToggleBind.Binding then
+				CloseSettings()
+			end
+		end)
+	end
+
+	WindowConfig.CloseSettings = CloseSettings
+	if WindowConfig.SettingsMenu then
+		BuildSettings()
+	end
+
 	------------------------------------------------------------------ tabs
 	local function SelectTab(Entry)
 		for _, Other in ipairs(Tabs) do
@@ -1852,6 +3352,8 @@ function Azurion:MakeWindow(WindowConfig)
 			Container.CanvasSize = UDim2.new(0, 0, 0, Container.UIListLayout.AbsoluteContentSize.Y + 30)
 		end)
 
+		TabFolders[Container] = TabConfig.ConfigFolder
+
 		local Entry = {Name = TabConfig.Name, Frame = TabFrame, Container = Container, Hidden = false}
 		table.insert(Tabs, Entry)
 
@@ -1868,929 +3370,6 @@ function Azurion:MakeWindow(WindowConfig)
 		end)
 
 		FilterTabs()
-
-		--------------------------------------------------------------- elements
-		local function GetElements(ItemParent)
-			local ElementFunction = {}
-
-			-- Functions shared by all elements
-			local function AddCommon(Object, Frame, NameLabel, Config)
-				function Object:SetName(Text)
-					if NameLabel then
-						NameLabel.Text = tostring(Text)
-					end
-				end
-				function Object:SetCallback(Function)
-					Config.Callback = Function or function() end
-				end
-				function Object:SetVisible(State)
-					Frame.Visible = State and true or false
-				end
-				function Object:GetFrame()
-					return Frame
-				end
-				function Object:Destroy()
-					if Config.Flag and Azurion.Flags[Config.Flag] == Object then
-						Azurion.Flags[Config.Flag] = nil
-					end
-					Frame:Destroy()
-				end
-				return Object
-			end
-
-			local function HoverEffects(Click, Frame)
-				AddConnection(Click.MouseEnter, function()
-					TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 3)}):Play()
-				end)
-				AddConnection(Click.MouseLeave, function()
-					TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = CurrentTheme().Second}):Play()
-				end)
-				AddConnection(Click.MouseButton1Up, function()
-					TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 3)}):Play()
-				end)
-				AddConnection(Click.MouseButton1Down, function()
-					TweenService:Create(Frame, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Shade(CurrentTheme().Second, 6)}):Play()
-				end)
-			end
-
-			---------------------------------------------------------- Label
-			function ElementFunction:AddLabel(Text)
-				local LabelFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 30),
-					BackgroundTransparency = 0.7,
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", Text, 15), {
-						Size = UDim2.new(1, -12, 1, 0),
-						Position = UDim2.new(0, 12, 0, 0),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke")
-				}), "Second")
-
-				local LabelFunction = {}
-				function LabelFunction:Set(ToChange)
-					LabelFrame.Content.Text = ToChange
-				end
-				return AddCommon(LabelFunction, LabelFrame, LabelFrame.Content, {})
-			end
-
-			---------------------------------------------------------- Divider
-			function ElementFunction:AddDivider()
-				local DividerFrame = SetProps(MakeElement("TFrame"), {
-					Size = UDim2.new(1, 0, 0, 8),
-					Parent = ItemParent
-				})
-				AddThemeObject(SetProps(MakeElement("Frame"), {
-					Size = UDim2.new(1, 0, 0, 1),
-					AnchorPoint = Vector2.new(0, 0.5),
-					Position = UDim2.new(0, 0, 0.5, 0),
-					Parent = DividerFrame
-				}), "Stroke")
-				return AddCommon({}, DividerFrame, nil, {})
-			end
-
-			---------------------------------------------------------- Paragraph
-			function ElementFunction:AddParagraph(Text, Content)
-				Text = Text or "Text"
-				Content = Content or "Content"
-
-				local ParagraphFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 30),
-					BackgroundTransparency = 0.7,
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", Text, 15), {
-						Size = UDim2.new(1, -12, 0, 14),
-						Position = UDim2.new(0, 12, 0, 10),
-						Font = Enum.Font.GothamBold,
-						Name = "Title"
-					}), "Text"),
-					AddThemeObject(SetProps(MakeElement("Label", "", 13), {
-						Size = UDim2.new(1, -24, 0, 0),
-						Position = UDim2.new(0, 12, 0, 26),
-						Font = Enum.Font.GothamSemibold,
-						Name = "Content",
-						TextWrapped = true
-					}), "TextDark"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke")
-				}), "Second")
-
-				AddConnection(ParagraphFrame.Content:GetPropertyChangedSignal("Text"), function()
-					ParagraphFrame.Content.Size = UDim2.new(1, -24, 0, ParagraphFrame.Content.TextBounds.Y)
-					ParagraphFrame.Size = UDim2.new(1, 0, 0, ParagraphFrame.Content.TextBounds.Y + 35)
-				end)
-
-				ParagraphFrame.Content.Text = Content
-
-				local ParagraphFunction = {}
-				function ParagraphFunction:Set(ToChange)
-					ParagraphFrame.Content.Text = ToChange
-				end
-				function ParagraphFunction:SetTitle(ToChange)
-					ParagraphFrame.Title.Text = ToChange
-				end
-				return AddCommon(ParagraphFunction, ParagraphFrame, ParagraphFrame.Title, {})
-			end
-
-			---------------------------------------------------------- Button
-			function ElementFunction:AddButton(ButtonConfig)
-				ButtonConfig = ButtonConfig or {}
-				ButtonConfig.Name = ButtonConfig.Name or "Button"
-				ButtonConfig.Callback = ButtonConfig.Callback or function() end
-				if ButtonConfig.Icon == nil then
-					ButtonConfig.Icon = "mouse-pointer-click"
-				end
-
-				local Button = {}
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local ButtonIcon = AddThemeObject(SetProps(MakeElement("Image", ButtonConfig.Icon), {
-					Size = UDim2.new(0, 20, 0, 20),
-					Position = UDim2.new(1, -30, 0, 7),
-					Name = "Icon"
-				}), "TextDark")
-
-				local ButtonFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 33),
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", ButtonConfig.Name, 15), {
-						Size = UDim2.new(1, -12, 1, 0),
-						Position = UDim2.new(0, 12, 0, 0),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					ButtonIcon,
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					Click
-				}), "Second")
-
-				HoverEffects(Click, ButtonFrame)
-
-				AddConnection(Click.MouseButton1Up, function()
-					task.spawn(function()
-						ButtonConfig.Callback()
-					end)
-				end)
-
-				function Button:Set(ButtonText)
-					ButtonFrame.Content.Text = ButtonText
-				end
-				function Button:SetIcon(Icon)
-					ApplyIcon(ButtonIcon, Icon)
-					ButtonIcon.Visible = Icon ~= false and Icon ~= nil and Icon ~= ""
-				end
-				function Button:Click()
-					task.spawn(function()
-						ButtonConfig.Callback()
-					end)
-				end
-
-				Button:SetIcon(ButtonConfig.Icon)
-				return AddCommon(Button, ButtonFrame, ButtonFrame.Content, ButtonConfig)
-			end
-
-			---------------------------------------------------------- Toggle
-			function ElementFunction:AddToggle(ToggleConfig)
-				ToggleConfig = ToggleConfig or {}
-				ToggleConfig.Name = ToggleConfig.Name or "Toggle"
-				ToggleConfig.Default = ToggleConfig.Default or false
-				ToggleConfig.Callback = ToggleConfig.Callback or function() end
-				ToggleConfig.Color = ToggleConfig.Color or Color3.fromRGB(9, 99, 195)
-				ToggleConfig.Flag = ToggleConfig.Flag or nil
-				ToggleConfig.Save = ToggleConfig.Save or false
-
-				local Toggle = {Value = ToggleConfig.Default, Save = ToggleConfig.Save, Type = "Toggle"}
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local ToggleBox = SetChildren(SetProps(MakeElement("RoundFrame", ToggleConfig.Color, 0, 4), {
-					Size = UDim2.new(0, 24, 0, 24),
-					Position = UDim2.new(1, -24, 0.5, 0),
-					AnchorPoint = Vector2.new(0.5, 0.5)
-				}), {
-					SetProps(MakeElement("Stroke"), {
-						Color = ToggleConfig.Color,
-						Name = "Stroke",
-						Transparency = 0.5
-					}),
-					SetProps(MakeElement("Image", "check"), {
-						Size = UDim2.new(0, 20, 0, 20),
-						AnchorPoint = Vector2.new(0.5, 0.5),
-						Position = UDim2.new(0.5, 0, 0.5, 0),
-						ImageColor3 = Color3.fromRGB(255, 255, 255),
-						Name = "Ico"
-					}),
-				})
-
-				local ToggleFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 38),
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", ToggleConfig.Name, 15), {
-						Size = UDim2.new(1, -12, 1, 0),
-						Position = UDim2.new(0, 12, 0, 0),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					ToggleBox,
-					Click
-				}), "Second")
-
-				function Toggle:Set(Value)
-					Toggle.Value = Value
-					TweenService:Create(ToggleBox, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {BackgroundColor3 = Toggle.Value and ToggleConfig.Color or CurrentTheme().Divider}):Play()
-					TweenService:Create(ToggleBox.Stroke, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Color = Toggle.Value and ToggleConfig.Color or CurrentTheme().Stroke}):Play()
-					TweenService:Create(ToggleBox.Ico, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {ImageTransparency = Toggle.Value and 0 or 1, Size = Toggle.Value and UDim2.new(0, 20, 0, 20) or UDim2.new(0, 8, 0, 8)}):Play()
-					ToggleConfig.Callback(Toggle.Value)
-				end
-
-				function Toggle:Toggle()
-					Toggle:Set(not Toggle.Value)
-				end
-
-				function Toggle:SetColor(Color)
-					ToggleConfig.Color = Color
-					Toggle:Set(Toggle.Value)
-				end
-
-				Toggle:Set(Toggle.Value)
-
-				HoverEffects(Click, ToggleFrame)
-				AddConnection(Click.MouseButton1Up, function()
-					SaveCfg(game.GameId)
-					Toggle:Set(not Toggle.Value)
-				end)
-
-				if ToggleConfig.Flag then
-					Azurion.Flags[ToggleConfig.Flag] = Toggle
-				end
-				return AddCommon(Toggle, ToggleFrame, ToggleFrame.Content, ToggleConfig)
-			end
-
-			---------------------------------------------------------- Slider
-			function ElementFunction:AddSlider(SliderConfig)
-				SliderConfig = SliderConfig or {}
-				SliderConfig.Name = SliderConfig.Name or "Slider"
-				SliderConfig.Min = SliderConfig.Min or 0
-				SliderConfig.Max = SliderConfig.Max or 100
-				SliderConfig.Increment = SliderConfig.Increment or 1
-				SliderConfig.Default = SliderConfig.Default or 50
-				SliderConfig.Callback = SliderConfig.Callback or function() end
-				SliderConfig.ValueName = SliderConfig.ValueName or ""
-				SliderConfig.Color = SliderConfig.Color or Color3.fromRGB(9, 149, 98)
-				SliderConfig.Flag = SliderConfig.Flag or nil
-				SliderConfig.Save = SliderConfig.Save or false
-
-				local Slider = {Value = SliderConfig.Default, Save = SliderConfig.Save, Type = "Slider"}
-
-				local SliderDrag = SetChildren(SetProps(MakeElement("RoundFrame", SliderConfig.Color, 0, 5), {
-					Size = UDim2.new(0, 0, 1, 0),
-					BackgroundTransparency = 0.3,
-					ClipsDescendants = true
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", "value", 13), {
-						Size = UDim2.new(1, -12, 0, 14),
-						Position = UDim2.new(0, 12, 0, 6),
-						Font = Enum.Font.GothamBold,
-						Name = "Value",
-						TextTransparency = 0
-					}), "Text")
-				})
-
-				local SliderBar = SetChildren(SetProps(MakeElement("RoundFrame", SliderConfig.Color, 0, 5), {
-					Size = UDim2.new(1, -24, 0, 26),
-					Position = UDim2.new(0, 12, 0, 30),
-					BackgroundTransparency = 0.9
-				}), {
-					SetProps(MakeElement("Stroke"), {
-						Color = SliderConfig.Color
-					}),
-					AddThemeObject(SetProps(MakeElement("Label", "value", 13), {
-						Size = UDim2.new(1, -12, 0, 14),
-						Position = UDim2.new(0, 12, 0, 6),
-						Font = Enum.Font.GothamBold,
-						Name = "Value",
-						TextTransparency = 0.8
-					}), "Text"),
-					SliderDrag
-				})
-
-				local SliderFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
-					Size = UDim2.new(1, 0, 0, 65),
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", SliderConfig.Name, 15), {
-						Size = UDim2.new(1, -12, 0, 14),
-						Position = UDim2.new(0, 12, 0, 10),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					SliderBar
-				}), "Second")
-
-				local function FromPointer(PointerX)
-					local Scale = math.clamp((PointerX - SliderBar.AbsolutePosition.X) / SliderBar.AbsoluteSize.X, 0, 1)
-					Slider:Set(SliderConfig.Min + ((SliderConfig.Max - SliderConfig.Min) * Scale))
-				end
-
-				MakePointerDrag(SliderBar, {
-					Begin = function(StartPos)
-						FromPointer(StartPos.X)
-					end,
-					Move = function(_, Current)
-						FromPointer(Current.X)
-					end,
-					End = function()
-						SaveCfg(game.GameId)
-					end
-				})
-
-				function Slider:Set(Value)
-					self.Value = math.clamp(RoundTo(Value, SliderConfig.Increment), SliderConfig.Min, SliderConfig.Max)
-					local Range = SliderConfig.Max - SliderConfig.Min
-					local Scale = Range == 0 and 0 or (self.Value - SliderConfig.Min) / Range
-					TweenService:Create(SliderDrag, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = UDim2.fromScale(Scale, 1)}):Play()
-					SliderBar.Value.Text = tostring(self.Value) .. " " .. SliderConfig.ValueName
-					SliderDrag.Value.Text = tostring(self.Value) .. " " .. SliderConfig.ValueName
-					SliderConfig.Callback(self.Value)
-				end
-
-				function Slider:SetRange(Min, Max)
-					SliderConfig.Min = Min
-					SliderConfig.Max = Max
-					Slider:Set(Slider.Value)
-				end
-
-				Slider:Set(Slider.Value)
-				if SliderConfig.Flag then
-					Azurion.Flags[SliderConfig.Flag] = Slider
-				end
-				return AddCommon(Slider, SliderFrame, SliderFrame.Content, SliderConfig)
-			end
-
-			---------------------------------------------------------- Dropdown
-			function ElementFunction:AddDropdown(DropdownConfig)
-				DropdownConfig = DropdownConfig or {}
-				DropdownConfig.Name = DropdownConfig.Name or "Dropdown"
-				DropdownConfig.Options = DropdownConfig.Options or {}
-				DropdownConfig.Default = DropdownConfig.Default or ""
-				DropdownConfig.Callback = DropdownConfig.Callback or function() end
-				DropdownConfig.Flag = DropdownConfig.Flag or nil
-				DropdownConfig.Save = DropdownConfig.Save or false
-
-				local Dropdown = {Value = DropdownConfig.Default, Options = DropdownConfig.Options, Buttons = {}, Toggled = false, Type = "Dropdown", Save = DropdownConfig.Save}
-				local MaxElements = 5
-
-				if not table.find(Dropdown.Options, Dropdown.Value) then
-					Dropdown.Value = "..."
-				end
-
-				local DropdownList = MakeElement("List")
-
-				local DropdownContainer = AddThemeObject(SetProps(SetChildren(MakeElement("ScrollFrame", Color3.fromRGB(40, 40, 40), 4), {
-					DropdownList
-				}), {
-					Parent = ItemParent,
-					Position = UDim2.new(0, 0, 0, 38),
-					Size = UDim2.new(1, 0, 1, -38),
-					ClipsDescendants = true
-				}), "Divider")
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local DropdownFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 38),
-					Parent = ItemParent,
-					ClipsDescendants = true
-				}), {
-					DropdownContainer,
-					SetProps(SetChildren(MakeElement("TFrame"), {
-						AddThemeObject(SetProps(MakeElement("Label", DropdownConfig.Name, 15), {
-							Size = UDim2.new(1, -12, 1, 0),
-							Position = UDim2.new(0, 12, 0, 0),
-							Font = Enum.Font.GothamBold,
-							Name = "Content"
-						}), "Text"),
-						AddThemeObject(SetProps(MakeElement("Image", "chevron-down"), {
-							Size = UDim2.new(0, 20, 0, 20),
-							AnchorPoint = Vector2.new(0, 0.5),
-							Position = UDim2.new(1, -30, 0.5, 0),
-							Name = "Ico"
-						}), "TextDark"),
-						AddThemeObject(SetProps(MakeElement("Label", "Selecionado", 13), {
-							Size = UDim2.new(1, -40, 1, 0),
-							Font = Enum.Font.Gotham,
-							Name = "Selected",
-							TextXAlignment = Enum.TextXAlignment.Right
-						}), "TextDark"),
-						AddThemeObject(SetProps(MakeElement("Frame"), {
-							Size = UDim2.new(1, 0, 0, 1),
-							Position = UDim2.new(0, 0, 1, -1),
-							Name = "Line",
-							Visible = false
-						}), "Stroke"),
-						Click
-					}), {
-						Size = UDim2.new(1, 0, 0, 38),
-						ClipsDescendants = true,
-						Name = "F"
-					}),
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					MakeElement("Corner")
-				}), "Second")
-
-				AddConnection(DropdownList:GetPropertyChangedSignal("AbsoluteContentSize"), function()
-					DropdownContainer.CanvasSize = UDim2.new(0, 0, 0, DropdownList.AbsoluteContentSize.Y)
-				end)
-
-				local function AddOptions(Options)
-					for _, Option in pairs(Options) do
-						local OptionBtn = AddThemeObject(SetProps(SetChildren(MakeElement("Button"), {
-							MakeElement("Corner", 0, 6),
-							AddThemeObject(SetProps(MakeElement("Label", Option, 13, 0.4), {
-								Position = UDim2.new(0, 8, 0, 0),
-								Size = UDim2.new(1, -8, 1, 0),
-								Name = "Title"
-							}), "Text")
-						}), {
-							Parent = DropdownContainer,
-							Size = UDim2.new(1, 0, 0, 28),
-							BackgroundTransparency = 1,
-							ClipsDescendants = true
-						}), "Divider")
-
-						AddConnection(OptionBtn.MouseButton1Click, function()
-							Dropdown:Set(Option)
-							SaveCfg(game.GameId)
-						end)
-
-						Dropdown.Buttons[Option] = OptionBtn
-					end
-				end
-
-				local function ResetButtons()
-					for _, v in pairs(Dropdown.Buttons) do
-						TweenService:Create(v, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
-						TweenService:Create(v.Title, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {TextTransparency = 0.4}):Play()
-					end
-				end
-
-				function Dropdown:Refresh(Options, Delete)
-					Options = Options or {}
-					local Copy = {}
-					for i, v in ipairs(Options) do
-						Copy[i] = v
-					end
-					if Delete then
-						for _, v in pairs(Dropdown.Buttons) do
-							v:Destroy()
-						end
-						Dropdown.Buttons = {}
-						Dropdown.Options = {}
-					end
-					for _, v in ipairs(Copy) do
-						table.insert(Dropdown.Options, v)
-					end
-					AddOptions(Copy)
-				end
-
-				function Dropdown:Set(Value)
-					if not table.find(Dropdown.Options, Value) then
-						Dropdown.Value = "..."
-						DropdownFrame.F.Selected.Text = Dropdown.Value
-						ResetButtons()
-						return
-					end
-
-					Dropdown.Value = Value
-					DropdownFrame.F.Selected.Text = Dropdown.Value
-
-					ResetButtons()
-					TweenService:Create(Dropdown.Buttons[Value], TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {BackgroundTransparency = 0}):Play()
-					TweenService:Create(Dropdown.Buttons[Value].Title, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {TextTransparency = 0}):Play()
-					return DropdownConfig.Callback(Dropdown.Value)
-				end
-
-				function Dropdown:Get()
-					return Dropdown.Value
-				end
-
-				AddConnection(Click.MouseButton1Click, function()
-					Dropdown.Toggled = not Dropdown.Toggled
-					DropdownFrame.F.Line.Visible = Dropdown.Toggled
-					TweenService:Create(DropdownFrame.F.Ico, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Rotation = Dropdown.Toggled and 180 or 0}):Play()
-					if #Dropdown.Options > MaxElements then
-						TweenService:Create(DropdownFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Dropdown.Toggled and UDim2.new(1, 0, 0, 38 + (MaxElements * 28)) or UDim2.new(1, 0, 0, 38)}):Play()
-					else
-						TweenService:Create(DropdownFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Dropdown.Toggled and UDim2.new(1, 0, 0, DropdownList.AbsoluteContentSize.Y + 38) or UDim2.new(1, 0, 0, 38)}):Play()
-					end
-				end)
-
-				local InitialOptions = Dropdown.Options
-				Dropdown.Options = {}
-				Dropdown:Refresh(InitialOptions, false)
-				Dropdown:Set(Dropdown.Value)
-				if DropdownConfig.Flag then
-					Azurion.Flags[DropdownConfig.Flag] = Dropdown
-				end
-				return AddCommon(Dropdown, DropdownFrame, DropdownFrame.F.Content, DropdownConfig)
-			end
-
-			---------------------------------------------------------- Bind
-			function ElementFunction:AddBind(BindConfig)
-				BindConfig = BindConfig or {}
-				BindConfig.Name = BindConfig.Name or "Keybind"
-				BindConfig.Default = BindConfig.Default or Enum.KeyCode.Unknown
-				BindConfig.Hold = BindConfig.Hold or false
-				BindConfig.Callback = BindConfig.Callback or function() end
-				BindConfig.Flag = BindConfig.Flag or nil
-				BindConfig.Save = BindConfig.Save or false
-
-				local Bind = {Value = nil, Binding = false, Type = "Bind", Save = BindConfig.Save}
-				local Holding = false
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local BindBox = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
-					Size = UDim2.new(0, 24, 0, 24),
-					Position = UDim2.new(1, -12, 0.5, 0),
-					AnchorPoint = Vector2.new(1, 0.5)
-				}), {
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					AddThemeObject(SetProps(MakeElement("Label", BindConfig.Name, 14), {
-						Size = UDim2.new(1, 0, 1, 0),
-						Font = Enum.Font.GothamBold,
-						TextXAlignment = Enum.TextXAlignment.Center,
-						Name = "Value"
-					}), "Text")
-				}), "Main")
-
-				local BindFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 38),
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", BindConfig.Name, 15), {
-						Size = UDim2.new(1, -12, 1, 0),
-						Position = UDim2.new(0, 12, 0, 0),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					BindBox,
-					Click
-				}), "Second")
-
-				AddConnection(BindBox.Value:GetPropertyChangedSignal("Text"), function()
-					TweenService:Create(BindBox, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, BindBox.Value.TextBounds.X + 16, 0, 24)}):Play()
-				end)
-
-				AddConnection(Click.InputEnded, function(Input)
-					if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
-						if Bind.Binding then return end
-						Bind.Binding = true
-						BindBox.Value.Text = ""
-					end
-				end)
-
-				AddConnection(UserInputService.InputBegan, function(Input)
-					if UserInputService:GetFocusedTextBox() then return end
-					if (Input.KeyCode.Name == Bind.Value or Input.UserInputType.Name == Bind.Value) and not Bind.Binding then
-						if BindConfig.Hold then
-							Holding = true
-							BindConfig.Callback(Holding)
-						else
-							BindConfig.Callback()
-						end
-					elseif Bind.Binding then
-						local Key
-						pcall(function()
-							if not CheckKey(BlacklistedKeys, Input.KeyCode) then
-								Key = Input.KeyCode
-							end
-						end)
-						pcall(function()
-							if CheckKey(WhitelistedMouse, Input.UserInputType) and not Key then
-								Key = Input.UserInputType
-							end
-						end)
-						Key = Key or Bind.Value
-						Bind:Set(Key)
-						SaveCfg(game.GameId)
-					end
-				end)
-
-				AddConnection(UserInputService.InputEnded, function(Input)
-					if Input.KeyCode.Name == Bind.Value or Input.UserInputType.Name == Bind.Value then
-						if BindConfig.Hold and Holding then
-							Holding = false
-							BindConfig.Callback(Holding)
-						end
-					end
-				end)
-
-				HoverEffects(Click, BindFrame)
-
-				function Bind:Set(Key)
-					Bind.Binding = false
-					Bind.Value = Key or Bind.Value
-					Bind.Value = Bind.Value.Name or Bind.Value
-					BindBox.Value.Text = Bind.Value
-				end
-
-				Bind:Set(BindConfig.Default)
-				if BindConfig.Flag then
-					Azurion.Flags[BindConfig.Flag] = Bind
-				end
-				return AddCommon(Bind, BindFrame, BindFrame.Content, BindConfig)
-			end
-
-			---------------------------------------------------------- Textbox
-			function ElementFunction:AddTextbox(TextboxConfig)
-				TextboxConfig = TextboxConfig or {}
-				TextboxConfig.Name = TextboxConfig.Name or "Textbox"
-				TextboxConfig.Default = TextboxConfig.Default or ""
-				TextboxConfig.Placeholder = TextboxConfig.Placeholder or "Type here..."
-				TextboxConfig.TextDisappear = TextboxConfig.TextDisappear or false
-				TextboxConfig.Callback = TextboxConfig.Callback or function() end
-				TextboxConfig.Flag = TextboxConfig.Flag or nil
-				TextboxConfig.Save = TextboxConfig.Save or false
-
-				local Textbox = {Value = TextboxConfig.Default, Save = TextboxConfig.Save, Type = "Textbox"}
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local TextboxActual = AddThemeObject(Create("TextBox", {
-					Size = UDim2.new(1, 0, 1, 0),
-					BackgroundTransparency = 1,
-					TextColor3 = Color3.fromRGB(255, 255, 255),
-					PlaceholderColor3 = Color3.fromRGB(210, 210, 210),
-					PlaceholderText = TextboxConfig.Placeholder,
-					Font = Enum.Font.GothamSemibold,
-					TextXAlignment = Enum.TextXAlignment.Center,
-					TextSize = 14,
-					ClearTextOnFocus = false
-				}), "Text")
-
-				local TextContainer = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
-					Size = UDim2.new(0, 24, 0, 24),
-					Position = UDim2.new(1, -12, 0.5, 0),
-					AnchorPoint = Vector2.new(1, 0.5)
-				}), {
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					TextboxActual
-				}), "Main")
-
-				local TextboxFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 38),
-					Parent = ItemParent
-				}), {
-					AddThemeObject(SetProps(MakeElement("Label", TextboxConfig.Name, 15), {
-						Size = UDim2.new(1, -12, 1, 0),
-						Position = UDim2.new(0, 12, 0, 0),
-						Font = Enum.Font.GothamBold,
-						Name = "Content"
-					}), "Text"),
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-					TextContainer,
-					Click
-				}), "Second")
-
-				AddConnection(TextboxActual:GetPropertyChangedSignal("Text"), function()
-					local Width = math.clamp(TextboxActual.TextBounds.X + 16, 24, 220)
-					TweenService:Create(TextContainer, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {Size = UDim2.new(0, Width, 0, 24)}):Play()
-				end)
-
-				AddConnection(TextboxActual.FocusLost, function()
-					Textbox.Value = TextboxActual.Text
-					TextboxConfig.Callback(TextboxActual.Text)
-					SaveCfg(game.GameId)
-					if TextboxConfig.TextDisappear then
-						TextboxActual.Text = ""
-					end
-				end)
-
-				function Textbox:Set(Text)
-					Textbox.Value = tostring(Text)
-					TextboxActual.Text = Textbox.Value
-					TextboxConfig.Callback(Textbox.Value)
-				end
-
-				function Textbox:Get()
-					return TextboxActual.Text
-				end
-
-				function Textbox:SetPlaceholder(Text)
-					TextboxActual.PlaceholderText = tostring(Text)
-				end
-
-				TextboxActual.Text = TextboxConfig.Default
-
-				HoverEffects(Click, TextboxFrame)
-				AddConnection(Click.MouseButton1Up, function()
-					TextboxActual:CaptureFocus()
-				end)
-
-				if TextboxConfig.Flag then
-					Azurion.Flags[TextboxConfig.Flag] = Textbox
-				end
-				return AddCommon(Textbox, TextboxFrame, TextboxFrame.Content, TextboxConfig)
-			end
-
-			---------------------------------------------------------- Colorpicker
-			function ElementFunction:AddColorpicker(ColorpickerConfig)
-				ColorpickerConfig = ColorpickerConfig or {}
-				ColorpickerConfig.Name = ColorpickerConfig.Name or "Color picker"
-				ColorpickerConfig.Default = ColorpickerConfig.Default or Color3.fromRGB(255, 255, 255)
-				ColorpickerConfig.Callback = ColorpickerConfig.Callback or function() end
-				ColorpickerConfig.Flag = ColorpickerConfig.Flag or nil
-				ColorpickerConfig.Save = ColorpickerConfig.Save or false
-
-				local ColorH, ColorS, ColorV = Color3.toHSV(ColorpickerConfig.Default)
-				local Colorpicker = {Value = ColorpickerConfig.Default, Toggled = false, Type = "Colorpicker", Save = ColorpickerConfig.Save}
-
-				local ColorSelection = Create("ImageLabel", {
-					Size = UDim2.new(0, 18, 0, 18),
-					Position = UDim2.new(ColorS, 0, 1 - ColorV, 0),
-					ScaleType = Enum.ScaleType.Fit,
-					AnchorPoint = Vector2.new(0.5, 0.5),
-					BackgroundTransparency = 1,
-					ImageColor3 = Color3.fromRGB(255, 255, 255)
-				})
-				ApplyIcon(ColorSelection, "circle")
-
-				local HueSelection = Create("ImageLabel", {
-					Size = UDim2.new(0, 18, 0, 18),
-					Position = UDim2.new(0.5, 0, 1 - ColorH, 0),
-					ScaleType = Enum.ScaleType.Fit,
-					AnchorPoint = Vector2.new(0.5, 0.5),
-					BackgroundTransparency = 1,
-					ImageColor3 = Color3.fromRGB(255, 255, 255)
-				})
-				ApplyIcon(HueSelection, "circle")
-
-				local Color = Create("ImageLabel", {
-					Size = UDim2.new(1, -25, 1, 0),
-					Visible = false,
-					Image = "rbxassetid://4155801252",
-					BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
-				}, {
-					Create("UICorner", {CornerRadius = UDim.new(0, 5)}),
-					ColorSelection
-				})
-
-				local Hue = Create("Frame", {
-					Size = UDim2.new(0, 20, 1, 0),
-					Position = UDim2.new(1, -20, 0, 0),
-					Visible = false
-				}, {
-					Create("UIGradient", {Rotation = 270, Color = ColorSequence.new{ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 0, 4)), ColorSequenceKeypoint.new(0.20, Color3.fromRGB(234, 255, 0)), ColorSequenceKeypoint.new(0.40, Color3.fromRGB(21, 255, 0)), ColorSequenceKeypoint.new(0.60, Color3.fromRGB(0, 255, 255)), ColorSequenceKeypoint.new(0.80, Color3.fromRGB(0, 17, 255)), ColorSequenceKeypoint.new(0.90, Color3.fromRGB(255, 0, 251)), ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 0, 4))}}),
-					Create("UICorner", {CornerRadius = UDim.new(0, 5)}),
-					HueSelection
-				})
-
-				local ColorpickerContainer = Create("Frame", {
-					Position = UDim2.new(0, 0, 0, 32),
-					Size = UDim2.new(1, 0, 1, -32),
-					BackgroundTransparency = 1,
-					ClipsDescendants = true
-				}, {
-					Hue,
-					Color,
-					Create("UIPadding", {
-						PaddingLeft = UDim.new(0, 35),
-						PaddingRight = UDim.new(0, 35),
-						PaddingBottom = UDim.new(0, 10),
-						PaddingTop = UDim.new(0, 17)
-					})
-				})
-
-				local Click = SetProps(MakeElement("Button"), {
-					Size = UDim2.new(1, 0, 1, 0)
-				})
-
-				local ColorpickerBox = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 4), {
-					Size = UDim2.new(0, 24, 0, 24),
-					Position = UDim2.new(1, -12, 0.5, 0),
-					AnchorPoint = Vector2.new(1, 0.5)
-				}), {
-					AddThemeObject(MakeElement("Stroke"), "Stroke")
-				}), "Main")
-
-				local ColorpickerFrame = AddThemeObject(SetChildren(SetProps(MakeElement("RoundFrame", Color3.fromRGB(255, 255, 255), 0, 5), {
-					Size = UDim2.new(1, 0, 0, 38),
-					Parent = ItemParent
-				}), {
-					SetProps(SetChildren(MakeElement("TFrame"), {
-						AddThemeObject(SetProps(MakeElement("Label", ColorpickerConfig.Name, 15), {
-							Size = UDim2.new(1, -12, 1, 0),
-							Position = UDim2.new(0, 12, 0, 0),
-							Font = Enum.Font.GothamBold,
-							Name = "Content"
-						}), "Text"),
-						ColorpickerBox,
-						Click,
-						AddThemeObject(SetProps(MakeElement("Frame"), {
-							Size = UDim2.new(1, 0, 0, 1),
-							Position = UDim2.new(0, 0, 1, -1),
-							Name = "Line",
-							Visible = false
-						}), "Stroke"),
-					}), {
-						Size = UDim2.new(1, 0, 0, 38),
-						ClipsDescendants = true,
-						Name = "F"
-					}),
-					ColorpickerContainer,
-					AddThemeObject(MakeElement("Stroke"), "Stroke"),
-				}), "Second")
-
-				AddConnection(Click.MouseButton1Click, function()
-					Colorpicker.Toggled = not Colorpicker.Toggled
-					TweenService:Create(ColorpickerFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = Colorpicker.Toggled and UDim2.new(1, 0, 0, 148) or UDim2.new(1, 0, 0, 38)}):Play()
-					Color.Visible = Colorpicker.Toggled
-					Hue.Visible = Colorpicker.Toggled
-					ColorpickerFrame.F.Line.Visible = Colorpicker.Toggled
-				end)
-
-				local function UpdateColorPicker()
-					local NewColor = Color3.fromHSV(ColorH, ColorS, ColorV)
-					ColorpickerBox.BackgroundColor3 = NewColor
-					Color.BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
-					Colorpicker.Value = NewColor
-					ColorpickerConfig.Callback(NewColor)
-				end
-
-				MakePointerDrag(Color, {
-					Begin = function(StartPos)
-						ColorS = math.clamp((StartPos.X - Color.AbsolutePosition.X) / Color.AbsoluteSize.X, 0, 1)
-						ColorV = 1 - math.clamp((StartPos.Y - Color.AbsolutePosition.Y) / Color.AbsoluteSize.Y, 0, 1)
-						ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
-						UpdateColorPicker()
-					end,
-					Move = function(_, Current)
-						ColorS = math.clamp((Current.X - Color.AbsolutePosition.X) / Color.AbsoluteSize.X, 0, 1)
-						ColorV = 1 - math.clamp((Current.Y - Color.AbsolutePosition.Y) / Color.AbsoluteSize.Y, 0, 1)
-						ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
-						UpdateColorPicker()
-					end,
-					End = function()
-						SaveCfg(game.GameId)
-					end
-				})
-
-				MakePointerDrag(Hue, {
-					Begin = function(StartPos)
-						local HueY = math.clamp((StartPos.Y - Hue.AbsolutePosition.Y) / Hue.AbsoluteSize.Y, 0, 1)
-						HueSelection.Position = UDim2.new(0.5, 0, HueY, 0)
-						ColorH = 1 - HueY
-						UpdateColorPicker()
-					end,
-					Move = function(_, Current)
-						local HueY = math.clamp((Current.Y - Hue.AbsolutePosition.Y) / Hue.AbsoluteSize.Y, 0, 1)
-						HueSelection.Position = UDim2.new(0.5, 0, HueY, 0)
-						ColorH = 1 - HueY
-						UpdateColorPicker()
-					end,
-					End = function()
-						SaveCfg(game.GameId)
-					end
-				})
-
-				function Colorpicker:Set(Value)
-					ColorH, ColorS, ColorV = Color3.toHSV(Value)
-					ColorSelection.Position = UDim2.new(ColorS, 0, 1 - ColorV, 0)
-					HueSelection.Position = UDim2.new(0.5, 0, 1 - ColorH, 0)
-					Color.BackgroundColor3 = Color3.fromHSV(ColorH, 1, 1)
-					Colorpicker.Value = Value
-					ColorpickerBox.BackgroundColor3 = Value
-					ColorpickerConfig.Callback(Value)
-				end
-
-				Colorpicker:Set(Colorpicker.Value)
-				if ColorpickerConfig.Flag then
-					Azurion.Flags[ColorpickerConfig.Flag] = Colorpicker
-				end
-				return AddCommon(Colorpicker, ColorpickerFrame, ColorpickerFrame.F.Content, ColorpickerConfig)
-			end
-
-			return ElementFunction
-		end
 
 		--------------------------------------------------------------- section
 		local ElementFunction = {}
@@ -2826,8 +3405,10 @@ function Azurion:MakeWindow(WindowConfig)
 				SectionFrame.Holder.Size = UDim2.new(1, 0, 0, SectionFrame.Holder.UIListLayout.AbsoluteContentSize.Y)
 			end)
 
+			TabFolders[SectionFrame.Holder] = TabConfig.ConfigFolder
+
 			local SectionFunction = {}
-			for i, v in next, GetElements(SectionFrame.Holder) do
+			for i, v in next, GetElements(SectionFrame.Holder, TabConfig.Name .. "/" .. SectionConfig.Name) do
 				SectionFunction[i] = v
 			end
 			function SectionFunction:SetName(Text)
@@ -2842,7 +3423,7 @@ function Azurion:MakeWindow(WindowConfig)
 			return SectionFunction
 		end
 
-		for i, v in next, GetElements(Container) do
+		for i, v in next, GetElements(Container, TabConfig.Name) do
 			ElementFunction[i] = v
 		end
 
