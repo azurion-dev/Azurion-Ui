@@ -1,6 +1,6 @@
 # Azurion UI — Simple Documentation :D
  
-Azurion UI is the **Orion Library, modified by Azurion**. It is a UI library for Roblox scripts. Docs version: **1.1.0** (matches `source.lua`).
+Azurion UI is the **Orion Library, modified by Azurion**. It is a UI library for Roblox scripts. Docs version: **1.1** (matches `source.lua`).
  
 Every section below ends with a **complete example** you can copy and run. Examples assume you already did the setup from sections 1 to 4 (`Azurion`, `Window`, `Tab`).
  
@@ -184,6 +184,7 @@ Extra functions: `:Set(text)`, `:SetIcon(icon)`, `:Click()`.
 -- Complete example
 local Btn = Tab:AddButton({
     Name = "Click me",
+    Description = "Hey!",
     Icon = "mouse-pointer-click",       -- optional, any Lucide name
     Callback = function()
         print("clicked")
@@ -205,6 +206,7 @@ Extra functions: `:Set(bool)`, `:Toggle()`, `:SetColor(color)`.
 -- Complete example
 local Toggle = Tab:AddToggle({
     Name = "Infinite jump",
+    Description = "Wow",
     Default = false,
     Color = Color3.fromRGB(9, 99, 195),
     Flag = "infjump",
@@ -229,6 +231,7 @@ Extra functions: `:Set(value)`, `:SetRange(min, max)`.
 -- Complete example
 local Slider = Tab:AddSlider({
     Name = "Walk speed",
+    Description = "",
     Min = 16,
     Max = 200,
     Default = 16,
@@ -258,6 +261,7 @@ Extra functions: `:Set(value)`, `:Get()`, `:Refresh(list, deleteOld)`.
 -- Complete example
 local Dropdown = Tab:AddDropdown({
     Name = "Mode",
+    Description = "really",
     Options = { "Normal", "Fast", "Turbo" },
     Default = "Normal",
     Flag = "mode",
@@ -281,6 +285,7 @@ Extra function: `:Set(key)`. With `Hold = true` the callback gets `true` when pr
 -- Complete example
 Tab:AddBind({
     Name = "Fly key",
+    Description = "",
     Default = Enum.KeyCode.E,
     Hold = false,
     Flag = "flykey",
@@ -292,6 +297,7 @@ Tab:AddBind({
  
 local HoldBind = Tab:AddBind({
     Name = "Sprint (hold)",
+    Description = "",
     Default = Enum.KeyCode.Q,
     Hold = true,
     Callback = function(isHolding)
@@ -310,6 +316,7 @@ Extra functions: `:Set(text)`, `:Get()`, `:SetPlaceholder(text)`. The callback r
 -- Complete example
 local Box = Tab:AddTextbox({
     Name = "Player name",
+    Description = "",
     Default = "",
     Placeholder = "Type here...",
     TextDisappear = false,             -- true = clears the box after submit
@@ -333,6 +340,7 @@ Options: `Name`, `Default`, `Flag`, `Save`, `Callback`. Extra function: `:Set(co
 -- Complete example
 local Picker = Tab:AddColorpicker({
     Name = "ESP color",
+    Description = "",
     Default = Color3.fromRGB(0, 170, 255),
     Flag = "espcolor",
     Save = true,
